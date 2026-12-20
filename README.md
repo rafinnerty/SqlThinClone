@@ -4,7 +4,7 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
-> **Status: v0.2, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (69 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, and clones on a second server from a shared image; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
+> **Status: v0.3, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (88 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, clones on a second server from a shared image, and masked images; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
 
 ## How it works
 
@@ -83,7 +83,38 @@ C:\SqlThinClone\
   mounts\dev_alice\db\  where each clone's files appear while attached
 ```
 
-To mask data before anyone sees it, pass a script: `-PostRestoreScript .\mask.sql`. It runs against the restored database before the image is sealed, and `GO` separators are supported.
+To change data before anyone sees it, pass a script: `-PostRestoreScript .\mask.sql` (`GO` separators are supported). It runs on a staging copy outside the image; the result is backed up and restored into the image, so values the script overwrote can't be recovered from the image file. See [Masking personal data](#masking-personal-data).
+
+## Masking personal data
+
+Masking happens once, when the image is built, so every clone starts with masked data. It has three steps: find the personal data, have a person review the rules, then mask.
+
+```powershell
+# 1. Find personal data with dbatools: column names plus patterns in sampled data.
+Invoke-DbaDbPiiScan -SqlInstance sql1 -Database Sales
+New-DbaDbMaskingConfig -SqlInstance sql1 -Database Sales -Path .\mask
+
+# 2. Review the JSON. Remove every column that isn't personal data (the generated file lists all of them,
+#    keys included), and give Random/String columns a Format such as ??######? (? letter, # digit).
+
+# 3. Turn the reviewed rules into one set-based T-SQL script, read it, then build the image with it.
+New-SqlThinCloneMaskScript -ConfigPath .\mask\SQL1.Sales.DataMaskingConfig.json -OutFile .\mask-sales.sql
+New-SqlThinCloneImage -Name SalesMasked -SqlInstance . -BackupPath D:\Backups\Sales.bak -PostRestoreScript .\mask-sales.sql -Execute
+```
+
+dbatools finds personal data well but masks one row at a time (about 10 rows a second in the lab), and an interrupted run leaves a half-masked database. The generated script instead:
+
+- masks each table with **one UPDATE, in one transaction**: everything or nothing;
+- **refuses to start** if a listed column is missing or is part of a primary key, unique constraint or foreign key;
+- picks realistic fakes by a **salted hash** of the original, so the same value always gets the same fake within a run (joins on masked values still match), while the salt is new each run and never stored;
+- keeps shapes: names, emails `@example.com`, phone numbers in Ofcom's drama range (07700 900xxx), UK-style postcodes, Luhn-valid card numbers starting 4000, dates shifted by 1 to 365 days, and any `Format` you give;
+- keeps NULLs NULL, cuts values to the column length, then rebuilds the masked tables and empties the log.
+
+Supported rules: `Name`/`Person` first, last and full name; `Internet/Email`, `Internet/UserName`; `Phone/PhoneNumber`; `Person/DateOfBirth` and `Date/*`; `Address/StreetAddress`, `City`, `ZipCode`; `Finance/CreditCardNumber`; `Lorem/*` (free text becomes a neutral sentence); any rule with a `Format` or a `StaticValue`. Anything else is refused by name rather than guessed.
+
+**Why staging matters:** masking inside the image left 18 of 25 sample originals readable in the image file (in freed pages and the log), where a sysadmin on a dev server could read them with `DBCC PAGE`. Masking a staging copy and building the image from its backup left none.
+
+Free text is only as safe as its rule: dbatools flagged the `Notes` column because it contained emails, but would not have flagged notes holding only names. Review free-text columns by eye.
 
 ## Sharing images across servers
 
@@ -151,6 +182,8 @@ A clone of the 50 GB database holds 106.5 million rows, and `DBCC CHECKDB` on it
 
 **Across servers:** an AdventureWorks image published to a share on sql1 (8 s, 420 MB) was cloned on sql1 in 5.7 s and on sql2 in 42.7 s, each clone 36 MB. A write in sql1's clone did not appear in sql2's, `DBCC CHECKDB` on sql2's clone (reading the image over the network) was clean, the library listed both hosts' clones, deleting the image was refused until both were removed, and the image's hash was unchanged. Why the first clone on sql2 took longer than on sql1 has not been investigated yet.
 
+**Masking:** a test database of 20,000 fake people (names, emails, phones, NI numbers, addresses, card numbers, plus NI numbers, emails and names hidden in columns called `Ref2`, `Col7` and `Notes`). dbatools' scan found all 13 personal-data columns, including the hidden ones, plus one false alarm (`Product.ProductId`). Its generated config proposed masking every column, keys included. With a reviewed config, dbatools masked about 14,000 rows in 25 minutes before the run was stopped; the generated T-SQL script masked all 50,000 rows, rebuilt the tables and emptied the log in 6.3 s. Afterwards: no masked value equal to its original except one phone number that was already in the 07700 900xxx range; all NI numbers, phone numbers and card numbers (Luhn) valid in shape; no orphaned rows; emails shared between tables still matched (10,002 before and after); `DBCC CHECKDB` clean. A byte search for 25 sample originals found all 25 in the unmasked image file and none in the masked image file. A script listing a primary-key column was refused before changing anything.
+
 Every check in the list above passed for both databases. Both clones of a database were attached at once (Windows gave the second disk a new signature), a table created in one clone did not appear in the other, and the image's hash was the same before and after. Hashing the 51 GB image with `Get-FileHash` took about two hours on this VM, so it is a lab check, not something to run routinely.
 
 ## Recovering from a failed run
@@ -170,7 +203,7 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 
 - **Remount after a reboot.** Mounted disks don't survive a restart. A scheduled task that remounts clones at start-up is the next feature.
 - **Library performance and permissions** at scale: many hosts, large images, and narrower share rights than the lab used.
-- **Built-in data masking** rather than a script you supply.
+- **Masking beyond the supported rules**, and a check that re-scans a masked image to prove no personal data is left.
 - **Self-service:** owners, expiry dates, quotas, a web UI or API.
 - **TDE-encrypted databases** (certificates must exist on each instance), FILESTREAM and full-text.
 - **Linux and containers,** where LVM or ZFS snapshots would replace VHDX.
@@ -182,4 +215,4 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 ```
 
-The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), and the guarantee that a dry run changes nothing.
+The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, and the guarantee that a dry run changes nothing.
