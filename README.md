@@ -4,7 +4,7 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
-> **Status: v0.1, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (52 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
+> **Status: v0.2, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (69 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, and clones on a second server from a shared image; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
 
 ## How it works
 
@@ -85,6 +85,38 @@ C:\SqlThinClone\
 
 To mask data before anyone sees it, pass a script: `-PostRestoreScript .\mask.sql`. It runs against the restored database before the image is sealed, and `GO` separators are supported.
 
+## Sharing images across servers
+
+An image can be published to a **library**: a folder, normally on a file share, that any SQL Server host can clone from. Each host reads unchanged pages from the shared image over the network and writes its changes to its own local differencing disk.
+
+```powershell
+# On the server that built the image: copy it to the library (dry run first, as always)
+Publish-SqlThinCloneImage -Name AW -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+
+# On any SQL Server host: clone straight from the library
+New-SqlThinClone -Name dev_carol -ImageName AW -Library \\files\SqlImages -SqlInstance . -Execute
+
+# See every host's clones of every library image
+Get-SqlThinClone -Library \\files\SqlImages | Format-Table Kind, Name, Image, SizeMB, Clones
+```
+
+The library holds, for each image:
+
+```text
+\\files\SqlImages\
+  AW.vhdx          read-only image, the parent of every clone on every host
+  AW.json          manifest: file layout and where it was built (written last, so a half-copied image is never offered)
+  AW.clones\       one marker per clone, e.g. SQL2.dev_carol.json
+```
+
+The markers let any host see every dependant, so `Remove-SqlThinCloneImage -Library` refuses while a clone exists anywhere, with no central database. `Remove-SqlThinClone` deletes its marker; if the share is unreachable at that moment it warns, and the marker must be deleted by hand.
+
+Things to know:
+- **Permissions.** The lab used a share with Full access for Domain Admins (who ran the tool) and Read for Domain Computers. Narrower setups are untested.
+- **The share must stay up.** Every clone on every host reads from it; if it goes away, those clones stop working.
+- **Speed.** Reads of unchanged data cross the network, so the share's disk and link matter. Writes stay local.
+- **Versions.** Each host's SQL Server must be the same version as the one that built the image, or newer.
+
 ## Lab test
 
 Run this on a Windows SQL Server VM before trusting the tool with anything real. Use a sample database such as AdventureWorks, never production data.
@@ -117,6 +149,8 @@ Clone time does not grow with the size of the database: a clone is a new differe
 
 A clone of the 50 GB database holds 106.5 million rows, and `DBCC CHECKDB` on it came back clean in 307 s.
 
+**Across servers:** an AdventureWorks image published to a share on sql1 (8 s, 420 MB) was cloned on sql1 in 5.7 s and on sql2 in 42.7 s, each clone 36 MB. A write in sql1's clone did not appear in sql2's, `DBCC CHECKDB` on sql2's clone (reading the image over the network) was clean, the library listed both hosts' clones, deleting the image was refused until both were removed, and the image's hash was unchanged. Why the first clone on sql2 took longer than on sql1 has not been investigated yet.
+
 Every check in the list above passed for both databases. Both clones of a database were attached at once (Windows gave the second disk a new signature), a table created in one clone did not appear in the other, and the image's hash was the same before and after. Hashing the 51 GB image with `Get-FileHash` took about two hours on this VM, so it is a lab check, not something to run routinely.
 
 ## Recovering from a failed run
@@ -135,7 +169,7 @@ If the server stops after an image is built (it is in the catalog and its file i
 These are what a product such as Redgate SQL Clone adds on top of the core technique:
 
 - **Remount after a reboot.** Mounted disks don't survive a restart. A scheduled task that remounts clones at start-up is the next feature.
-- **Images on a file share,** so clones on many servers share one image. VHDX parents work over SMB, but performance and permissions need testing.
+- **Library performance and permissions** at scale: many hosts, large images, and narrower share rights than the lab used.
 - **Built-in data masking** rather than a script you supply.
 - **Self-service:** owners, expiry dates, quotas, a web UI or API.
 - **TDE-encrypted databases** (certificates must exist on each instance), FILESTREAM and full-text.

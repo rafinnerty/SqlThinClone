@@ -155,6 +155,64 @@ $results = & $module {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    Write-Host 'Shared image library, on dummy files'
+    $lib = Join-Path ([IO.Path]::GetTempPath()) ('thinclone-lib-' + [guid]::NewGuid())
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('thinclone-test-' + [guid]::NewGuid())
+    try {
+        New-Item -ItemType Directory -Path $lib -Force | Out-Null
+        $lp = Get-TcLibraryPaths ($lib + [IO.Path]::DirectorySeparatorChar) 'SO2013'
+        Check 'library paths ignore a trailing separator' { $lp.Vhd -eq (Join-Path $lib 'SO2013.vhdx') -and $lp.Manifest -eq (Join-Path $lib 'SO2013.json') }
+        $mk = Get-TcMarkerPath $lib 'SO2013' 'sql2' 'dev_bob'
+        Check 'a marker is named HOST.clone.json in the image''s .clones folder' { $mk -eq (Join-Path (Join-Path $lib 'SO2013.clones') 'SQL2.dev_bob.json') }
+        Check 'a missing library image throws' { Throws { Read-TcLibraryImage $lib 'SO2013' } }
+        Check 'an image with no marker folder has no clones' { @(Get-TcLibraryClones $lib 'SO2013').Count -eq 0 }
+
+        # A local image to publish
+        $imgDir = Join-Path $root 'images'
+        New-Item -ItemType Directory -Path $imgDir -Force | Out-Null
+        $imgFile = Join-Path $imgDir 'SO2013.vhdx'
+        Set-Content -LiteralPath $imgFile -Value 'dummy image'
+        Save-TcCatalog ([pscustomobject]@{ Images = @([pscustomobject]@{ Name = 'SO2013'; VhdPath = $imgFile; Files = $layout; CreatedUtc = 'x' }); Clones = @() }) $root
+        Publish-SqlThinCloneImage -Name SO2013 -Root $root -Library $lib 6>$null
+        Check 'a dry-run publish copies nothing' { @(Get-ChildItem -LiteralPath $lib).Count -eq 0 }
+        Check 'publishing to a missing library is refused' { Throws { Publish-SqlThinCloneImage -Name SO2013 -Root $root -Library (Join-Path $lib 'nope') 6>$null } }
+        Check 'publishing an unknown image is refused' { Throws { Publish-SqlThinCloneImage -Name Nope -Root $root -Library $lib 6>$null } }
+
+        # Simulate a published image: what Publish-SqlThinCloneImage -Execute leaves behind
+        Set-Content -LiteralPath $lp.Vhd -Value 'dummy library image'
+        Set-ItemProperty -LiteralPath $lp.Vhd -Name IsReadOnly -Value $true
+        Write-TcJsonFile -Object ([pscustomobject]@{ Name = 'SO2013'; VhdPath = $lp.Vhd; Files = $layout; CreatedUtc = 'x' }) -Path $lp.Manifest
+        Check 'the manifest reads back with its file layout' { @((Read-TcLibraryImage $lib 'SO2013').Files).Count -eq 3 }
+        Check 'publishing over an existing library image is refused' { Throws { Publish-SqlThinCloneImage -Name SO2013 -Root $root -Library $lib 6>$null } }
+
+        New-Item -ItemType Directory -Path $lp.ClonesFolder -Force | Out-Null
+        Write-TcJsonFile -Object ([pscustomobject]@{ Name = 'dev_bob'; HostName = 'SQL2'; Database = 'dev_bob'; VhdPath = 'S:\x'; CreatedUtc = 'y' }) -Path $mk
+        Check 'a marker counts as a clone' { @(Get-TcLibraryClones $lib 'SO2013').Count -eq 1 }
+        $listed = @(Get-SqlThinClone -Library $lib)
+        Check 'the library listing shows the image and HOST\clone' { ($listed | Where-Object Kind -eq 'Image').Clones -eq 1 -and ($listed | Where-Object Kind -eq 'Clone').Name -eq 'SQL2\dev_bob' }
+        Check 'library image removal refuses while another host has a clone' { Throws { Remove-SqlThinCloneImage -Name SO2013 -Library $lib -Execute 6>$null } }
+        Check 'the library image is still there' { Test-Path -LiteralPath $lp.Vhd }
+        Check 'a local clone of a library image does not pin a local image of the same name' {
+            $c = Read-TcCatalog $root
+            $c.Clones = @([pscustomobject]@{ Name = 'dev_x'; Image = 'SO2013'; Library = $lib; VhdPath = 'x'; Database = 'dev_x'; CreatedUtc = 'z' })
+            Save-TcCatalog $c $root
+            (@(Get-SqlThinClone -Root $root) | Where-Object Kind -eq 'Image').Clones -eq 0
+        }
+
+        Remove-Item -LiteralPath $mk -Force
+        Remove-SqlThinCloneImage -Name SO2013 -Library $lib 6>$null
+        Check 'a dry-run library removal keeps everything' { (Test-Path -LiteralPath $lp.Vhd) -and (Test-Path -LiteralPath $lp.Manifest) }
+        Remove-SqlThinCloneImage -Name SO2013 -Library $lib -Execute 6>$null
+        Check 'with -Execute the image, manifest and empty marker folder are gone' { @(Get-ChildItem -LiteralPath $lib -Force).Count -eq 0 }
+        Check 'the local image is untouched' { Test-Path -LiteralPath $imgFile }
+    }
+    finally {
+        foreach ($d in $lib, $root) {
+            Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }
+            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }
 
