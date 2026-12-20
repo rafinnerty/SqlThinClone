@@ -5,13 +5,18 @@ param([string]$ImageName = 'SO2013', [string]$Root = 'S:\SqlThinClone', [string]
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\SqlThinClone\SqlThinClone.psd1') -Force
 
+# The ISE has no console, so Console.ReadLine would hang there; it shows Read-Host as a dialog instead.
+function Wait-Enter([string]$text) {
+    if ($Host.Name -match "ISE") { [void](Read-Host $text) }
+    else { Write-Host ($text + "...") -ForegroundColor Yellow -NoNewline; [void][Console]::ReadLine() }
+}
 function Step([string]$title, [string]$say) {
     Write-Host ''
     Write-Host ('=' * 70) -ForegroundColor DarkCyan
     Write-Host " $title" -ForegroundColor Cyan
     if ($say) { Write-Host " $say" -ForegroundColor Gray }
     Write-Host ('=' * 70) -ForegroundColor DarkCyan
-    [void](Read-Host ' Press Enter to run it')
+    Wait-Enter ' Press Enter to run it'
 }
 function Q([string]$db, [string]$sql) {
     $cn = New-Object System.Data.SqlClient.SqlConnection "Server=$SqlInstance;Database=$db;Integrated Security=SSPI;TrustServerCertificate=True"
