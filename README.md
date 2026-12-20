@@ -52,7 +52,7 @@ Other guards:
 ## Quick start
 
 ```powershell
-Import-Module .\thin-clone\SqlThinClone
+Import-Module .\SqlThinClone
 
 # 1. Review the plan for building an image. Nothing changes.
 New-SqlThinCloneImage -Name AW -SqlInstance . -BackupPath D:\Backups\AdventureWorks2022.bak
@@ -145,7 +145,7 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 ## Tests
 
 ```powershell
-pwsh -NoProfile -File .\thin-clone\tests\Invoke-SelfTest.ps1
+pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 ```
 
 The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), and the guarantee that a dry run changes nothing.
