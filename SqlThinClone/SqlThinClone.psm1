@@ -351,6 +351,68 @@ function Save-TcCatalog {
     Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 
+function Get-TcProp {
+    # Reads a property that older catalog records may not have (StrictMode would throw).
+    param($Object, [string]$Name)
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name } else { $null }
+}
+
+#endregion
+
+#region Shared image library --------------------------------------------------------------------
+# A library is a folder, normally on a file share, that clone hosts read images from:
+#   <Library>\<Image>.vhdx          read-only image, the parent of every clone on every host
+#   <Library>\<Image>.json          manifest: the image record (file layout, where it was built)
+#   <Library>\<Image>.clones\       one marker per clone, <HOST>.<clone>.json, so any host can
+#                                   see every dependant and an image in use is never deleted
+
+function Get-TcLibraryPaths {
+    param([Parameter(Mandatory)][string]$Library, [Parameter(Mandatory)][string]$Name)
+    $lib = $Library.TrimEnd('\', '/')
+    [pscustomobject]@{
+        Library      = $lib
+        Vhd          = Join-Path $lib "$Name.vhdx"
+        Manifest     = Join-Path $lib "$Name.json"
+        ClonesFolder = Join-Path $lib "$Name.clones"
+    }
+}
+
+function Get-TcMarkerPath {
+    param([string]$Library, [string]$ImageName, [string]$HostName, [string]$CloneName)
+    Join-Path (Get-TcLibraryPaths $Library $ImageName).ClonesFolder ('{0}.{1}.json' -f $HostName.ToUpperInvariant(), $CloneName)
+}
+
+function Read-TcLibraryImage {
+    param([Parameter(Mandatory)][string]$Library, [Parameter(Mandatory)][string]$Name)
+    $p = Get-TcLibraryPaths $Library $Name
+    if (-not (Test-Path -LiteralPath $p.Manifest)) { throw "No image named '$Name' in library $($p.Library) (expected $($p.Manifest))." }
+    Get-Content -LiteralPath $p.Manifest -Raw | ConvertFrom-Json
+}
+
+function Get-TcLibraryClones {
+    param([Parameter(Mandatory)][string]$Library, [Parameter(Mandatory)][string]$Name)
+    $folder = (Get-TcLibraryPaths $Library $Name).ClonesFolder
+    if (-not (Test-Path -LiteralPath $folder)) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $folder -Filter '*.json' -File)) {
+        Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json
+    }
+}
+
+function Write-TcJsonFile {
+    # Writes through a temporary file, so a reader never sees half a file.
+    param([Parameter(Mandatory)]$Object, [Parameter(Mandatory)][string]$Path)
+    $tmp = "$Path.tmp"
+    $Object | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Copy-TcLargeFile {
+    # robocopy /J uses unbuffered I/O, which suits a multi-gigabyte file going to a share.
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$DestinationFolder)
+    $out = & robocopy.exe (Split-Path -Parent $Source) $DestinationFolder (Split-Path -Leaf $Source) /J /NP /NJH /NJS /R:2 /W:5 2>&1
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed (exit $LASTEXITCODE): $($out -join ' ')" }
+}
+
 #endregion
 
 #region Plan runner -----------------------------------------------------------------------------
@@ -491,14 +553,25 @@ function New-SqlThinClone {
         [Parameter(Mandatory)][string]$ImageName,
         [Parameter(Mandatory)][string]$SqlInstance,
         [string]$Root = $script:DefaultRoot,
+        [string]$Library,
         [switch]$Execute
     )
     Assert-TcName $Name 'Clone name'
+    Assert-TcName $ImageName 'Image name'
     $catalog = Read-TcCatalog $Root
-    $image = @($catalog.Images | Where-Object Name -eq $ImageName) | Select-Object -First 1
-    if (-not $image) { throw "No image named '$ImageName' in $Root. Run Get-SqlThinClone to list images." }
+    if ($Library) {
+        $image = Read-TcLibraryImage $Library $ImageName
+        $parentPath = (Get-TcLibraryPaths $Library $ImageName).Vhd
+        $marker = Get-TcMarkerPath $Library $ImageName $env:COMPUTERNAME $Name
+        if (Test-Path -LiteralPath $marker) { throw "The library already has a marker for $Name on this host: $marker" }
+    }
+    else {
+        $image = @($catalog.Images | Where-Object Name -eq $ImageName) | Select-Object -First 1
+        if (-not $image) { throw "No image named '$ImageName' in $Root. Run Get-SqlThinClone to list images, or pass -Library for a shared image." }
+        $parentPath = $image.VhdPath
+    }
     if (@($catalog.Clones | Where-Object Name -eq $Name).Count) { throw "A clone named '$Name' is already in $Root." }
-    if (-not (Test-Path -LiteralPath $image.VhdPath)) { throw "The image file is missing: $($image.VhdPath)" }
+    if (-not (Test-Path -LiteralPath $parentPath)) { throw "The image file is missing or unreachable: $parentPath" }
     $paths = Get-TcPaths -Root $Root -Name $Name -Kind Clone
     if (Test-Path -LiteralPath $paths.Vhd) { throw "$($paths.Vhd) already exists." }
 
@@ -506,16 +579,19 @@ function New-SqlThinClone {
     if (Test-TcDatabaseExists $SqlInstance $Name) { throw "Database $Name already exists on $SqlInstance." }
 
     $layout = @($image.Files)
-    $diskpart = New-TcDiskpartLine -Kind Child -Path $paths.Vhd -ParentPath $image.VhdPath
+    $diskpart = New-TcDiskpartLine -Kind Child -Path $paths.Vhd -ParentPath $parentPath
     $attachSql = Get-TcAttachSql -Database $Name -Layout $layout -DbFolder $paths.DbFolder
     $accounts = @(Get-TcServiceIdentities $SqlInstance)
     $record = [pscustomobject]@{
         Name        = $Name
         Image       = $ImageName
+        Library     = $(if ($Library) { (Get-TcLibraryPaths $Library $ImageName).Library } else { $null })
+        ParentPath  = $parentPath
         VhdPath     = $paths.Vhd
         MountPath   = $paths.Mount
         SqlInstance = $SqlInstance
         Database    = $Name
+        HostName    = $env:COMPUTERNAME
         CreatedBy   = "$env:USERDOMAIN\$env:USERNAME"
         CreatedUtc  = (Get-Date).ToUniversalTime().ToString('o')
     }
@@ -541,13 +617,20 @@ function New-SqlThinClone {
             $orphans = @(Get-TcOrphanedUsers -SqlInstance $SqlInstance -Database $Name)
             if ($orphans.Count) { Write-Warning "Users with no matching login on ${SqlInstance}: $($orphans -join ', ')" }
         }
-        New-TcStep 'Record the clone in the catalog' (Join-Path $Root 'catalog.json') {
-            $c = Read-TcCatalog $Root
-            $c.Clones = @($c.Clones) + $record
-            Save-TcCatalog $c $Root
-        }
     )
-    Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "New clone '$Name' of image '$ImageName' on $SqlInstance"
+    if ($Library) {
+        $steps += New-TcStep 'Register the clone in the library, so the shared image cannot be deleted under it' $marker {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $marker) -Force | Out-Null
+            Write-TcJsonFile -Object $record -Path $marker
+        }
+    }
+    $steps += New-TcStep 'Record the clone in the catalog' (Join-Path $Root 'catalog.json') {
+        $c = Read-TcCatalog $Root
+        $c.Clones = @($c.Clones) + $record
+        Save-TcCatalog $c $Root
+    }
+    $from = if ($Library) { "library image $parentPath" } else { "image '$ImageName'" }
+    Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "New clone '$Name' of $from on $SqlInstance"
 }
 
 function Get-SqlThinClone {
@@ -556,11 +639,25 @@ function Get-SqlThinClone {
         Lists images and clones, with each file's current size on disk.
     #>
     [CmdletBinding()]
-    param([string]$Root = $script:DefaultRoot)
-    $catalog = Read-TcCatalog $Root
+    param([string]$Root = $script:DefaultRoot, [string]$Library)
     $size = { param($p) if (Test-Path -LiteralPath $p) { [math]::Round((Get-Item -LiteralPath $p).Length / 1MB, 1) } else { $null } }
+    if ($Library) {
+        # Images in a shared library, with every host's clones of each.
+        foreach ($m in @(Get-ChildItem -LiteralPath $Library -Filter '*.json' -File -ErrorAction Stop)) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($m.Name)
+            if (-not (Test-TcName $name)) { continue }
+            $p = Get-TcLibraryPaths $Library $name
+            $clones = @(Get-TcLibraryClones $Library $name)
+            [pscustomobject]@{ Kind = 'Image'; Name = $name; Image = $null; Database = $null; SizeMB = (& $size $p.Vhd); Clones = $clones.Count; CreatedUtc = (Get-TcProp (Read-TcLibraryImage $Library $name) 'CreatedUtc'); Path = $p.Vhd }
+            foreach ($c in $clones) {
+                [pscustomobject]@{ Kind = 'Clone'; Name = "$($c.HostName)\$($c.Name)"; Image = $name; Database = $c.Database; SizeMB = $null; Clones = $null; CreatedUtc = $c.CreatedUtc; Path = $c.VhdPath }
+            }
+        }
+        return
+    }
+    $catalog = Read-TcCatalog $Root
     foreach ($i in $catalog.Images) {
-        $clones = @($catalog.Clones | Where-Object Image -eq $i.Name)
+        $clones = @($catalog.Clones | Where-Object { $_.Image -eq $i.Name -and -not (Get-TcProp $_ 'Library') })
         [pscustomobject]@{ Kind = 'Image'; Name = $i.Name; Image = $null; Database = $null; SizeMB = (& $size $i.VhdPath); Clones = $clones.Count; CreatedUtc = $i.CreatedUtc; Path = $i.VhdPath }
     }
     foreach ($c in $catalog.Clones) {
@@ -600,6 +697,17 @@ function Remove-SqlThinClone {
         New-TcStep 'Delete the differencing file' $clone.VhdPath {
             if (Test-Path -LiteralPath $clone.VhdPath) { Remove-Item -LiteralPath $clone.VhdPath -Force }
         }
+    )
+    $library = Get-TcProp $clone 'Library'
+    if ($library) {
+        $marker = Get-TcMarkerPath $library $clone.Image (Get-TcProp $clone 'HostName') $clone.Name
+        $steps += New-TcStep 'Remove the clone''s marker from the library' $marker {
+            # The clone is already gone locally, so an unreachable share only warns.
+            try { if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force -ErrorAction Stop } }
+            catch { Write-Warning "Could not remove $marker ($($_.Exception.Message)). Delete it by hand, or the library will refuse to delete image '$($clone.Image)'." }
+        }
+    }
+    $steps += @(
         New-TcStep 'Remove the clone from the catalog' (Join-Path $Root 'catalog.json') {
             $c = Read-TcCatalog $Root
             $c.Clones = @($c.Clones | Where-Object Name -ne $Name)
@@ -618,12 +726,38 @@ function Remove-SqlThinCloneImage {
     param(
         [Parameter(Mandatory)][string]$Name,
         [string]$Root = $script:DefaultRoot,
+        [string]$Library,
         [switch]$Execute
     )
+    if ($Library) {
+        Assert-TcName $Name 'Image name'
+        $p = Get-TcLibraryPaths $Library $Name
+        [void](Read-TcLibraryImage $Library $Name)
+        $dependants = @(Get-TcLibraryClones $Library $Name)
+        if ($dependants.Count) {
+            throw "Library image '$Name' still has $($dependants.Count) clone(s): $(($dependants | ForEach-Object { "$($_.HostName)\$($_.Name)" }) -join ', '). Remove them first; deleting the image would break them."
+        }
+        $steps = @(
+            New-TcStep 'Clear the read-only flag and delete the library image file' $p.Vhd {
+                if (Test-Path -LiteralPath $p.Vhd) {
+                    Set-ItemProperty -LiteralPath $p.Vhd -Name IsReadOnly -Value $false
+                    Remove-Item -LiteralPath $p.Vhd -Force
+                }
+            }
+            New-TcStep 'Delete its manifest and empty marker folder' $p.Manifest {
+                Remove-Item -LiteralPath $p.Manifest -Force
+                if ((Test-Path -LiteralPath $p.ClonesFolder) -and @(Get-ChildItem -LiteralPath $p.ClonesFolder -Force).Count -eq 0) {
+                    Remove-Item -LiteralPath $p.ClonesFolder -Force
+                }
+            }
+        )
+        Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Remove image '$Name' from library $($p.Library)"
+        return
+    }
     $catalog = Read-TcCatalog $Root
     $image = @($catalog.Images | Where-Object Name -eq $Name) | Select-Object -First 1
     if (-not $image) { throw "No image named '$Name' in $Root." }
-    $dependants = @($catalog.Clones | Where-Object Image -eq $Name)
+    $dependants = @($catalog.Clones | Where-Object { $_.Image -eq $Name -and -not (Get-TcProp $_ 'Library') })
     if ($dependants.Count) {
         throw "Image '$Name' still has $($dependants.Count) clone(s): $(($dependants.Name) -join ', '). Remove them first; deleting the image would break them."
     }
@@ -648,6 +782,56 @@ function Remove-SqlThinCloneImage {
     Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Remove image '$Name'"
 }
 
+function Publish-SqlThinCloneImage {
+    <#
+    .SYNOPSIS
+        Copies a local image to a shared library, so SQL Server hosts anywhere can clone it.
+    .DESCRIPTION
+        Clone hosts read unchanged pages from the library over the network and write changes to
+        their own local differencing disk. The local image is left in place; remove it with
+        Remove-SqlThinCloneImage once the library copy is in use.
+    .EXAMPLE
+        Publish-SqlThinCloneImage -Name SO2013 -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+        New-SqlThinClone -Name dev_bob -ImageName SO2013 -Library \\files\SqlImages -SqlInstance . -Execute
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Library,
+        [string]$Root = $script:DefaultRoot,
+        [switch]$Execute
+    )
+    Assert-TcName $Name 'Image name'
+    $catalog = Read-TcCatalog $Root
+    $image = @($catalog.Images | Where-Object Name -eq $Name) | Select-Object -First 1
+    if (-not $image) { throw "No image named '$Name' in $Root." }
+    if (-not (Test-Path -LiteralPath $image.VhdPath)) { throw "The image file is missing: $($image.VhdPath)" }
+    if (-not (Test-Path -LiteralPath $Library -PathType Container)) { throw "Library folder not found or not reachable: $Library" }
+    $p = Get-TcLibraryPaths $Library $Name
+    if ((Test-Path -LiteralPath $p.Vhd) -or (Test-Path -LiteralPath $p.Manifest)) { throw "Library $($p.Library) already has an image named '$Name'." }
+    if ([IO.Path]::GetFileName($image.VhdPath) -ne "$Name.vhdx") { throw "Expected the image file to be named $Name.vhdx, found $($image.VhdPath)." }
+
+    $manifest = [pscustomobject]@{}
+    foreach ($prop in $image.PSObject.Properties) { $manifest | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value }
+    $manifest.VhdPath = $p.Vhd
+    $manifest | Add-Member -NotePropertyName PublishedFrom -NotePropertyValue $env:COMPUTERNAME
+    $manifest | Add-Member -NotePropertyName PublishedUtc -NotePropertyValue ((Get-Date).ToUniversalTime().ToString('o'))
+    $sizeMB = [math]::Round((Get-Item -LiteralPath $image.VhdPath).Length / 1MB)
+
+    $steps = @(
+        New-TcStep "Copy the image to the library ($sizeMB MB)" "robocopy `"$(Split-Path -Parent $image.VhdPath)`" `"$($p.Library)`" $Name.vhdx /J" {
+            Copy-TcLargeFile -Source $image.VhdPath -DestinationFolder $p.Library
+        }
+        New-TcStep 'Mark the library copy read-only' $p.Vhd {
+            Set-ItemProperty -LiteralPath $p.Vhd -Name IsReadOnly -Value $true
+        }
+        New-TcStep 'Write the manifest (written last, so a half-copied image is never offered)' $p.Manifest {
+            Write-TcJsonFile -Object $manifest -Path $p.Manifest
+        }
+    )
+    Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Publish image '$Name' to $($p.Library)"
+}
+
 #endregion
 
-Export-ModuleMember -Function New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage
+Export-ModuleMember -Function New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage, Publish-SqlThinCloneImage
