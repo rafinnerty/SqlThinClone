@@ -213,6 +213,57 @@ $results = & $module {
         }
     }
 
+    Write-Host 'Mask script generator'
+    $mdir = Join-Path ([IO.Path]::GetTempPath()) ("tc-mask-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $mdir | Out-Null
+    try {
+        function New-MaskConfig([object[]]$Columns, [string]$Table = 'Customer', [string]$Schema = 'dbo') {
+            $f = Join-Path $mdir ("c" + [guid]::NewGuid().ToString('N') + '.json')
+            @{ Name = 'Db'; Type = 'DataMaskingConfiguration'; Tables = @(@{ Name = $Table; Schema = $Schema; Columns = $Columns }) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $f
+            $f
+        }
+        function Col($Name, $Type, $MaskingType, $SubType, $Format = $null, $StaticValue = $null) { @{ Name = $Name; ColumnType = $Type; MaskingType = $MaskingType; SubType = $SubType; Format = $Format; StaticValue = $StaticValue } }
+        $cfg = New-MaskConfig @(
+            (Col 'CustomerId' 'int' $null $null)
+            (Col 'FirstName' 'nvarchar' 'Name' 'FirstName')
+            (Col 'Email' 'nvarchar' 'Internet' 'Email')
+            (Col 'DateOfBirth' 'date' 'Person' 'DateOfBirth')
+            (Col 'NI' 'char' 'Random' 'String' '??######?')
+            (Col 'Card' 'varchar' 'Finance' 'CreditCardNumber')
+            (Col 'Status' 'varchar' 'Random' 'String' $null "O'Brien")
+        )
+        $sql = New-SqlThinCloneMaskScript -ConfigPath $cfg
+        Check 'one UPDATE for the table' { ([regex]::Matches($sql, '(?m)^UPDATE t SET')).Count -eq 1 }
+        Check 'masks inside one transaction' { $sql -match 'BEGIN TRANSACTION;' -and $sql -match '(?m)^COMMIT;' -and $sql -match 'SET XACT_ABORT ON' }
+        Check 'columns with no MaskingType are left alone' { $sql -notmatch '\[CustomerId\] =' }
+        Check 'refuses key columns and missing columns before changing anything' { $sql -match 'THROW 50001' -and $sql -match 'THROW 50002' -and $sql.IndexOf('THROW 50002') -lt $sql.IndexOf('BEGIN TRANSACTION') }
+        Check 'the salt is made at run time, not written into the script' { $sql -match 'DECLARE @salt nvarchar\(36\) = CONVERT\(nvarchar\(36\), NEWID\(\)\)' }
+        Check 'NULLs stay NULL' { $sql -match 'CASE WHEN t\.\[Email\] IS NULL THEN NULL' }
+        Check 'string values are cut to the column length' { $sql -match "COLUMNPROPERTY\(OBJECT_ID\(N'\[dbo\]\.\[Customer\]'\), N'Email', 'CharMaxLen'\)" -and $sql -match 'LEFT\(LOWER\(CONCAT' }
+        Check 'a ??######? format makes 9 characters from the hash' { ([regex]::Matches(($sql -split "`n" | Where-Object { $_ -match '\[NI\] =' }), 'SUBSTRING\(h\d+\.h, \d+, 1\)')).Count -eq 9 }
+        Check 'dates are shifted, never left the same' { $sql -match 'DATEADD\(day, CAST\(\(1 \+ ' }
+        Check 'card numbers get a Luhn check digit' { $sql -match '\(10 - \(' -and $sql -match "CONCAT\('4000'" }
+        Check 'a static value is quoted safely' { $sql -match "\[Status\] = CASE WHEN t\.\[Status\] IS NULL THEN NULL ELSE LEFT\(N'O''Brien'" }
+        Check 'the whole script is one batch (no GO), so the salt and lists stay in scope' { @(Split-TcSqlBatches $sql).Count -eq 1 }
+        Check 'the masked table is rebuilt and the log emptied afterwards' { $sql -match 'ALTER INDEX ALL ON \[dbo\]\.\[Customer\] REBUILD' -and $sql -match 'DBCC SHRINKFILE' -and $sql -match 'CHECKPOINT' }
+        Check 'names with ] and quotes are escaped' {
+            $odd = New-SqlThinCloneMaskScript -ConfigPath (New-MaskConfig @((Col "Na]me" 'nvarchar' 'Name' 'LastName')) -Table "Cust'o]mer")
+            $odd -match "FROM \[dbo\]\.\[Cust'o\]\]mer\] AS t" -and $odd -match "OBJECT_ID\(N'\[dbo\]\.\[Cust''o\]\]mer\]'\)"
+        }
+        Check 'an unsupported type is refused, naming the column' {
+            try { New-SqlThinCloneMaskScript -ConfigPath (New-MaskConfig @((Col 'X' 'varchar' 'Vehicle' 'Vin'))) | Out-Null; $false } catch { $_.Exception.Message -match 'dbo\.Customer\.X' -and $_.Exception.Message -match 'Vehicle/Vin' }
+        }
+        Check 'Random/String with no Format is refused with a hint' {
+            try { New-SqlThinCloneMaskScript -ConfigPath (New-MaskConfig @((Col 'X' 'varchar' 'Random' 'String'))) | Out-Null; $false } catch { $_.Exception.Message -match 'Format' }
+        }
+        Check 'a date rule on a text column is refused' { Throws { New-SqlThinCloneMaskScript -ConfigPath (New-MaskConfig @((Col 'X' 'varchar' 'Person' 'DateOfBirth'))) } }
+        Check 'a config with nothing to mask is refused' { Throws { New-SqlThinCloneMaskScript -ConfigPath (New-MaskConfig @((Col 'CustomerId' 'int' $null $null))) } }
+        $out = Join-Path $mdir 'mask.sql'
+        New-SqlThinCloneMaskScript -ConfigPath $cfg -OutFile $out 6>$null
+        Check '-OutFile writes the script' { (Get-Content -LiteralPath $out -Raw) -match 'UPDATE t SET' }
+    }
+    finally { Remove-Item -LiteralPath $mdir -Recurse -Force -ErrorAction SilentlyContinue }
+
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }
 

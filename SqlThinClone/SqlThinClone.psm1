@@ -454,9 +454,16 @@ function New-SqlThinCloneImage {
     <#
     .SYNOPSIS
         Builds a read-only image from a full backup. Clones are created from the image.
+    .DESCRIPTION
+        With -PostRestoreScript (for example a masking script from New-SqlThinCloneMaskScript), the backup is
+        first restored to a staging database outside the image, the script runs there, and the result is backed
+        up and restored into the image. A backup copies only pages in use, so the old values that masking leaves
+        in freed pages and in the log never reach the image.
     .EXAMPLE
         New-SqlThinCloneImage -Name AW -SqlInstance . -BackupPath D:\Backups\AdventureWorks.bak
         Dry run: prints every step, the T-SQL and the diskpart command. Add -Execute to run them.
+    .EXAMPLE
+        New-SqlThinCloneImage -Name AWMasked -SqlInstance . -BackupPath D:\Backups\AdventureWorks.bak -PostRestoreScript .\mask-aw.sql -Execute
     #>
     [CmdletBinding()]
     param(
@@ -478,12 +485,20 @@ function New-SqlThinCloneImage {
     Assert-TcLocalInstance $SqlInstance
     $imageDb = "__thinclone_image_$Name"
     if (Test-TcDatabaseExists $SqlInstance $imageDb) { throw "Database $imageDb already exists on $SqlInstance." }
+    $stageDb = "__thinclone_stage_$Name"
+    $stageFolder = Join-Path (Join-Path $Root 'staging') $Name
+    $stageBackup = Join-Path $stageFolder "$Name.bak"
+    if ($PostRestoreScript) {
+        if (Test-TcDatabaseExists $SqlInstance $stageDb) { throw "Database $stageDb already exists on $SqlInstance (left by an earlier failed run?). Drop it first." }
+        if (Test-Path -LiteralPath $stageFolder) { throw "$stageFolder already exists (left by an earlier failed run?). Delete it first." }
+    }
 
     $layout = @(ConvertTo-TcFileLayout @(Invoke-TcSql -SqlInstance $SqlInstance -Query "RESTORE FILELISTONLY FROM DISK = $(ConvertTo-TcSqlString $BackupPath);"))
     $maxMB = Get-TcImageMaximumMB -Layout $layout -MaximumSizeGB $MaximumSizeGB
     if ($maxMB -gt 2096128) { throw "The image would need $maxMB MB, over the 2 TB limit of an MBR disk. Pass a smaller -MaximumSizeGB, or use a smaller database for this version." }
     $diskpart = New-TcDiskpartLine -Kind Base -Path $paths.Vhd -MaximumMB $maxMB
-    $restoreSql = Get-TcRestoreSql -Database $imageDb -BackupPath $BackupPath -Layout $layout -DbFolder $paths.DbFolder
+    $imageSource = if ($PostRestoreScript) { $stageBackup } else { $BackupPath }
+    $restoreSql = Get-TcRestoreSql -Database $imageDb -BackupPath $imageSource -Layout $layout -DbFolder $paths.DbFolder
     $detachSql = Get-TcDetachSql $imageDb
     $accounts = @(Get-TcServiceIdentities $SqlInstance)
     $record = [pscustomobject]@{
@@ -497,7 +512,31 @@ function New-SqlThinCloneImage {
         Files             = $layout
     }
 
-    $steps = @(
+    $steps = @()
+    if ($PostRestoreScript) {
+        $stageRestoreSql = Get-TcRestoreSql -Database $stageDb -BackupPath $BackupPath -Layout $layout -DbFolder $stageFolder
+        $stageBackupSql = 'BACKUP DATABASE {0} TO DISK = {1} WITH INIT, COPY_ONLY, CHECKSUM;' -f (ConvertTo-TcQuotedName $stageDb), (ConvertTo-TcSqlString $stageBackup)
+        $stageDropSql = 'IF DB_ID({0}) IS NOT NULL BEGIN ALTER DATABASE {1} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {1}; END;' -f (ConvertTo-TcSqlString $stageDb), (ConvertTo-TcQuotedName $stageDb)
+        $steps += @(
+            New-TcStep "Create a staging folder outside the image and grant $($accounts -join ' and ') full control" (Format-TcGrant $stageFolder $accounts) {
+                New-Item -ItemType Directory -Path $stageFolder -Force | Out-Null
+                Grant-TcAccess -Path $stageFolder -Accounts $accounts
+            }
+            New-TcStep 'Restore the backup to a staging database' $stageRestoreSql {
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $stageRestoreSql -NonQuery
+            }
+            New-TcStep 'Run the post-restore script on the staging database (masking or clean-up)' "Script: $PostRestoreScript" {
+                Invoke-TcSqlScript -SqlInstance $SqlInstance -Database $stageDb -Path $PostRestoreScript
+            }
+            New-TcStep 'Back up the staging database (only pages in use are copied, so old values in freed pages stay behind)' $stageBackupSql {
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $stageBackupSql -NonQuery
+            }
+            New-TcStep 'Drop the staging database' $stageDropSql {
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $stageDropSql -NonQuery
+            }
+        )
+    }
+    $steps += @(
         New-TcStep "Create the image disk ($maxMB MB maximum, expandable)" "diskpart: $diskpart" {
             New-Item -ItemType Directory -Path $paths.VhdFolder -Force | Out-Null
             Invoke-TcDiskpart @($diskpart)
@@ -512,13 +551,13 @@ function New-SqlThinCloneImage {
             New-Item -ItemType Directory -Path $paths.DbFolder -Force | Out-Null
             Grant-TcAccess -Path $paths.DbFolder -Accounts $accounts
         }
-        New-TcStep 'Restore the backup into the image' $restoreSql {
+        New-TcStep $(if ($PostRestoreScript) { 'Restore the staged backup into the image' } else { 'Restore the backup into the image' }) $restoreSql {
             Invoke-TcSql -SqlInstance $SqlInstance -Query $restoreSql -NonQuery
         }
     )
     if ($PostRestoreScript) {
-        $steps += New-TcStep 'Run the post-restore script (masking or clean-up)' "Script: $PostRestoreScript" {
-            Invoke-TcSqlScript -SqlInstance $SqlInstance -Database $imageDb -Path $PostRestoreScript
+        $steps += New-TcStep 'Delete the staging folder and its backup' $stageFolder {
+            Remove-Item -LiteralPath $stageFolder -Recurse -Force
         }
     }
     $steps += @(
@@ -834,4 +873,196 @@ function Publish-SqlThinCloneImage {
 
 #endregion
 
-Export-ModuleMember -Function New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage, Publish-SqlThinCloneImage
+#region Data masking: a reviewed dbatools masking config, turned into one set-based T-SQL script ----
+
+# Word lists for realistic fake values. Every value is picked by a salted hash of the original, so the
+# same original always becomes the same fake within one run (joins on masked values still work), and
+# the salt is new each run and never stored, so fakes can't be traced back.
+$script:TcMaskLists = [ordered]@{
+    first  = 'Aaron Abigail Adam Aisha Alan Alice Amir Anna Ben Bethany Caleb Chloe Daniel Daisy Dylan Eleanor Elliot Erin Felix Fiona Gabriel Hannah Ibrahim Imogen Isaac Jasmine Joel Julia Kai Katie Liam Lucy Luke Maya Max Megan Nathan Niamh Owen Phoebe Reuben Rosie Ryan Sara Seth Tara Toby Zara'.Split(' ')
+    last   = 'Abbott Archer Bailey Barker Bennett Black Carter Chapman Cole Cooper Dixon Ellis Fisher Fletcher Foster Gibson Graham Grant Harper Hayes Holmes Hunt Kelly Kennedy Lawrence Lloyd Marsh Mason Mills Moore Morgan Palmer Parker Pearce Porter Price Reid Riley Russell Shaw Simpson Spencer Stevens Turner Ward Webb Wells West'.Split(' ')
+    street = 'Acacia Beech Birch Cedar Chestnut Elm Hawthorn Hazel Holly Juniper Larch Linden Maple Oak Poplar Rowan Spruce Sycamore Willow Yew'.Split(' ')
+    suffix = 'Road Street Lane Avenue Close Drive Grove Way Gardens Crescent'.Split(' ')
+    city   = 'Ashford Bedford Carlisle Chester Derby Durham Gloucester Harrogate Ipswich Kendal Lancaster Lincoln Luton Oxford Preston Reading Salisbury Stafford Swindon Taunton Truro Warwick Watford Worcester'.Split(' ')
+    area   = 'AB AL BA BH CB CM CT DE DT GL GU HP HR IP LN LU ME MK NN OX PE RG SG SN SO SP ST TA TN TR WR'.Split(' ')
+    note   = @('Customer contacted support about an order.', 'Delivery query resolved.', 'Refund processed.', 'Account details updated at customer request.', 'Follow-up call scheduled.', 'Complaint closed with no further action.', 'Item returned in good condition.', 'Customer asked about delivery times.')
+}
+$script:TcStringTypes = 'char', 'varchar', 'nchar', 'nvarchar'
+$script:TcDateTypes = 'date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset'
+
+function Get-TcMaskGenerator {
+    # Returns @{ Kind = 'string' | 'date'; Expr = <T-SQL>; Apply = <extra CROSS APPLY clauses> } for one column.
+    # $H is the alias whose column h holds the 32-byte SHA2_256 hash of the salted original value.
+    param([string]$MaskingType, [string]$SubType, [string]$Format, $StaticValue, [string]$H)
+    $num = { param([int]$k) "CAST(SUBSTRING($H.h, $k, 4) AS bigint)" }                 # 0 .. 4,294,967,295
+    $byte = { param([int]$k) "CAST(SUBSTRING($H.h, $k, 1) AS int)" }                   # 0 .. 255
+    $pick = { param([string]$list, [int]$k) "(SELECT v FROM #tc_$list WHERE i = $(& $num $k) % $($script:TcMaskLists[$list].Count))" }
+
+    if ($null -ne $StaticValue -and "$StaticValue" -ne '') {
+        return @{ Kind = 'string'; Expr = (ConvertTo-TcSqlString "$StaticValue"); Apply = @() }
+    }
+    if ($Format) {
+        # ? = a letter, # = a digit, anything else is kept as it is, e.g. ??######? for a UK NI number.
+        $parts = [Collections.Generic.List[string]]::new(); $k = 1
+        foreach ($ch in $Format.ToCharArray()) {
+            if ($ch -eq '?' -or $ch -eq '#') {
+                if ($k -gt 32) { throw "Format '$Format' has more than 32 ? and # placeholders." }
+                if ($ch -eq '?') { $parts.Add("SUBSTRING('ABCEGHJKLMNPRSTWXYZ', 1 + $(& $byte $k) % 19, 1)") } else { $parts.Add("CHAR(48 + $(& $byte $k) % 10)") }
+                $k++
+            }
+            else { $parts.Add((ConvertTo-TcSqlString ([string]$ch))) }
+        }
+        return @{ Kind = 'string'; Expr = "CONCAT($($parts -join ', '))"; Apply = @() }
+    }
+    $first = & $pick first 1; $last = & $pick last 5
+    $hex6 = "LOWER(LEFT(CONVERT(varchar(64), $H.h, 2), 6))"
+    switch ("$MaskingType/$SubType") {
+        { $_ -in 'Name/FirstName', 'Person/FirstName' } { return @{ Kind = 'string'; Expr = $first; Apply = @() } }
+        { $_ -in 'Name/LastName', 'Person/LastName' } { return @{ Kind = 'string'; Expr = $last; Apply = @() } }
+        { $_ -in 'Name/FullName', 'Person/FullName' } { return @{ Kind = 'string'; Expr = "CONCAT($first, N' ', $last)"; Apply = @() } }
+        { $_ -in 'Internet/Email', 'Person/Email' } { return @{ Kind = 'string'; Expr = "LOWER(CONCAT($first, N'.', $last, N'.', $hex6, N'@example.com'))"; Apply = @() } }
+        'Internet/UserName' { return @{ Kind = 'string'; Expr = "LOWER(CONCAT($first, $hex6))"; Apply = @() } }
+        { $_ -in 'Phone/PhoneNumber', 'Person/Phone' } {
+            # 07700 900000 to 07700 900999 is Ofcom's range reserved for drama: never a real number.
+            return @{ Kind = 'string'; Expr = "CONCAT('07700 900', RIGHT(CONCAT('00', $(& $num 9) % 1000), 3))"; Apply = @() }
+        }
+        { $_ -in 'Person/DateOfBirth', 'Date/Past', 'Date/Recent', 'Date/Between', 'Date/Future', 'Date/Soon' } {
+            # Moved by 1 to 365 days either way: never the original date, and ages stay roughly right.
+            return @{ Kind = 'date'; Expr = "DATEADD(day, CAST((1 + $(& $num 9) % 365) * CASE WHEN $(& $num 13) % 2 = 0 THEN 1 ELSE -1 END AS int), {col})"; Apply = @() }
+        }
+        'Address/StreetAddress' { return @{ Kind = 'string'; Expr = "CONCAT(1 + $(& $num 9) % 199, N' ', $(& $pick street 13), N' ', $(& $pick suffix 17))"; Apply = @() } }
+        'Address/City' { return @{ Kind = 'string'; Expr = (& $pick city 13); Apply = @() } }
+        { $_ -in 'Address/ZipCode', 'Address/PostCode' } {
+            $inward = "SUBSTRING('ABDEFGHJLNPQRSTUWXYZ', 1 + $(& $byte 25) % 20, 1), SUBSTRING('ABDEFGHJLNPQRSTUWXYZ', 1 + $(& $byte 26) % 20, 1)"
+            return @{ Kind = 'string'; Expr = "CONCAT($(& $pick area 13), 1 + $(& $num 17) % 9, ' ', $(& $num 21) % 10, $inward)"; Apply = @() }
+        }
+        { $_ -in 'Finance/CreditCardNumber', 'Finance/CardNumber' } {
+            # A 4000 prefix, 11 hashed digits and a correct Luhn check digit, so card validation still passes.
+            $digits = "CONCAT('4000', RIGHT(CONCAT('000000', $(& $num 1) % 1000000), 6), RIGHT(CONCAT('00000', $(& $num 5) % 100000), 5))"
+            $terms = foreach ($i in 1..15) {
+                $d = "CAST(SUBSTRING(${H}c.s, $i, 1) AS int)"
+                if ($i % 2 -eq 1) { "($d * 2 - CASE WHEN $d > 4 THEN 9 ELSE 0 END)" } else { $d }
+            }
+            return @{ Kind = 'string'; Expr = "CONCAT(${H}c.s, (10 - ($($terms -join ' + ')) % 10) % 10)"; Apply = @("CROSS APPLY (SELECT s = $digits) AS ${H}c") }
+        }
+        { $MaskingType -eq 'Lorem' } { return @{ Kind = 'string'; Expr = (& $pick note 1); Apply = @() } }
+    }
+    $hint = if ("$MaskingType/$SubType" -match '^Random/') { ' Give it a Format such as ??######? or a StaticValue.' } else { '' }
+    throw "Masking type '$MaskingType/$SubType' is not supported.$hint"
+}
+
+function New-SqlThinCloneMaskScript {
+    <#
+    .SYNOPSIS
+        Turns a reviewed dbatools masking config (from New-DbaDbMaskingConfig) into one set-based T-SQL script.
+    .DESCRIPTION
+        dbatools is good at finding personal data but masks one row at a time. This writes a script that masks
+        every listed column with one UPDATE per table, inside one transaction, then rebuilds the masked tables
+        and empties the log so old values don't linger in the data or log. The script runs against the current
+        database, so it can be passed to New-SqlThinCloneImage -PostRestoreScript.
+
+        The script refuses to run if a listed column is part of a primary key, unique constraint or foreign
+        key (masking those breaks the database), or if a listed column doesn't exist.
+    .EXAMPLE
+        New-SqlThinCloneMaskScript -ConfigPath .\SQL1.Sales.DataMaskingConfig.json -OutFile .\mask-sales.sql
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$ConfigPath, [string]$OutFile)
+    $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+    $tables = @(Get-TcProp $config 'Tables' | Where-Object { $_ })
+    if (-not $tables.Count) { throw "No tables in $ConfigPath." }
+
+    $sb = [Text.StringBuilder]::new()
+    $line = { param([string]$s) [void]$sb.AppendLine($s) }
+    $guards = [Collections.Generic.List[string]]::new()
+    $declares = [Collections.Generic.List[string]]::new()
+    $updates = [Collections.Generic.List[string]]::new()
+    $tidy = [Collections.Generic.List[string]]::new()
+    $n = 0; $colCount = 0
+    foreach ($t in $tables) {
+        $schema = if (Get-TcProp $t 'Schema') { [string]$t.Schema } else { 'dbo' }
+        $obj = '{0}.{1}' -f (ConvertTo-TcQuotedName $schema), (ConvertTo-TcQuotedName ([string]$t.Name))
+        $sets = [Collections.Generic.List[string]]::new(); $applies = [Collections.Generic.List[string]]::new()
+        foreach ($c in @(Get-TcProp $t 'Columns' | Where-Object { $_ })) {
+            if (-not (Get-TcProp $c 'MaskingType')) { continue }
+            if (Get-TcProp $c 'Action') { throw "$schema.$($t.Name).$($c.Name): dbatools Actions are not supported; remove the column or give it a MaskingType." }
+            $n++; $colCount++
+            $h = "h$n"; $col = 't.' + (ConvertTo-TcQuotedName ([string]$c.Name))
+            $type = ([string](Get-TcProp $c 'ColumnType')).ToLowerInvariant()
+            try { $g = Get-TcMaskGenerator -MaskingType $c.MaskingType -SubType (Get-TcProp $c 'SubType') -Format (Get-TcProp $c 'Format') -StaticValue (Get-TcProp $c 'StaticValue') -H $h }
+            catch { throw "$schema.$($t.Name).$($c.Name): $($_.Exception.Message)" }
+            $isString = $type -in $script:TcStringTypes; $isDate = $type -in $script:TcDateTypes
+            if (($g.Kind -eq 'string' -and -not $isString) -or ($g.Kind -eq 'date' -and -not $isDate)) {
+                throw "$schema.$($t.Name).$($c.Name): $($c.MaskingType)/$(Get-TcProp $c 'SubType') makes a $($g.Kind) but the column is $type."
+            }
+            $guards.Add("($(ConvertTo-TcSqlString $schema), $(ConvertTo-TcSqlString ([string]$t.Name)), $(ConvertTo-TcSqlString ([string]$c.Name)))")
+            $hashInput = if ($isDate) { "CONVERT(nvarchar(40), $col, 126)" } else { "CONVERT(nvarchar(4000), $col)" }
+            $applies.Add("    CROSS APPLY (SELECT h = HASHBYTES('SHA2_256', CONCAT(@salt, N'|', $hashInput))) AS $h")
+            foreach ($a in $g.Apply) { $applies.Add("    $a") }
+            $expr = $g.Expr.Replace('{col}', $col)
+            if ($isString) {
+                $declares.Add("DECLARE @len$n int = ISNULL(NULLIF(COLUMNPROPERTY(OBJECT_ID(N'$($obj.Replace("'", "''"))'), $(ConvertTo-TcSqlString ([string]$c.Name)), 'CharMaxLen'), -1), 4000);")
+                $expr = "LEFT($expr, @len$n)"
+            }
+            $sets.Add("    $(ConvertTo-TcQuotedName ([string]$c.Name)) = CASE WHEN $col IS NULL THEN NULL ELSE $expr END")
+        }
+        if (-not $sets.Count) { continue }
+        $updates.Add("UPDATE t SET`r`n$($sets -join ",`r`n")`r`nFROM $obj AS t`r`n$($applies -join "`r`n");`r`nPRINT CONCAT(N'$($obj.Replace("'", "''")): ', @@ROWCOUNT, N' rows masked');")
+        $tidy.Add("IF OBJECTPROPERTY(OBJECT_ID(N'$($obj.Replace("'", "''"))'), 'TableHasClustIndex') = 0 ALTER TABLE $obj REBUILD;`r`nIF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'$($obj.Replace("'", "''"))') AND index_id > 0) ALTER INDEX ALL ON $obj REBUILD;")
+    }
+    if (-not $colCount) { throw "No columns with a MaskingType in $ConfigPath." }
+
+    & $line "-- Generated by SqlThinClone New-SqlThinCloneMaskScript from $(Split-Path -Leaf $ConfigPath), $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC."
+    & $line "-- Masks $colCount column(s) in $($updates.Count) table(s) of the current database: values are replaced, not hidden."
+    & $line '-- Review it before use. It runs in one transaction: it masks everything or nothing.'
+    & $line 'SET NOCOUNT ON; SET XACT_ABORT ON;'
+    & $line "DECLARE @salt nvarchar(36) = CONVERT(nvarchar(36), NEWID());  -- new every run, never stored"
+    & $line ''
+    & $line '-- 1. Safety checks: every column must exist, and none may be a key column.'
+    & $line "DECLARE @cols TABLE (s sysname, t sysname, c sysname);"
+    & $line "INSERT @cols VALUES $($guards -join ', ');"
+    & $line "DECLARE @missing nvarchar(max) = (SELECT STRING_AGG(CONCAT(s, N'.', t, N'.', c), N', ') FROM @cols WHERE COLUMNPROPERTY(OBJECT_ID(QUOTENAME(s) + N'.' + QUOTENAME(t)), c, 'ColumnId') IS NULL);"
+    & $line "IF @missing IS NOT NULL BEGIN DECLARE @m1 nvarchar(2048) = CONCAT(N'Masking stopped, nothing changed. Columns not found: ', @missing); THROW 50001, @m1, 1; END;"
+    & $line "DECLARE @keys nvarchar(max) = (SELECT STRING_AGG(CONCAT(m.s, N'.', m.t, N'.', m.c), N', ') FROM @cols m"
+    & $line "    JOIN sys.columns col ON col.object_id = OBJECT_ID(QUOTENAME(m.s) + N'.' + QUOTENAME(m.t)) AND col.name = m.c"
+    & $line "    WHERE EXISTS (SELECT 1 FROM sys.index_columns ic JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id"
+    & $line "                  WHERE ic.object_id = col.object_id AND ic.column_id = col.column_id AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1))"
+    & $line "       OR EXISTS (SELECT 1 FROM sys.foreign_key_columns f WHERE (f.parent_object_id = col.object_id AND f.parent_column_id = col.column_id)"
+    & $line "                                                       OR (f.referenced_object_id = col.object_id AND f.referenced_column_id = col.column_id)));"
+    & $line "IF @keys IS NOT NULL BEGIN DECLARE @m2 nvarchar(2048) = CONCAT(N'Masking stopped, nothing changed. These are key columns; masking them would break the database: ', @keys); THROW 50002, @m2, 1; END;"
+    foreach ($d in $declares) { & $line $d }
+    & $line ''
+    & $line '-- 2. Word lists for realistic fake values.'
+    foreach ($k in $script:TcMaskLists.Keys) {
+        $i = 0; $vals = foreach ($v in $script:TcMaskLists[$k]) { "($i, $(ConvertTo-TcSqlString $v))"; $i++ }
+        & $line "CREATE TABLE #tc_$k (i int PRIMARY KEY, v nvarchar(100) NOT NULL); INSERT #tc_$k VALUES $($vals -join ', ');"
+    }
+    & $line ''
+    & $line '-- 3. Mask: one UPDATE per table, all in one transaction.'
+    & $line 'BEGIN TRANSACTION;'
+    foreach ($u in $updates) { & $line $u }
+    & $line 'COMMIT;'
+    & $line ''
+    & $line '-- 4. Leave no old values behind: rebuild the masked tables, then empty and shrink the log.'
+    foreach ($x in $tidy) { & $line $x }
+    & $line "DECLARE @model nvarchar(60) = (SELECT recovery_model_desc FROM sys.databases WHERE database_id = DB_ID());"
+    & $line "IF @model <> N'SIMPLE' ALTER DATABASE CURRENT SET RECOVERY SIMPLE;"
+    & $line 'CHECKPOINT;'
+    & $line "DECLARE @shrink nvarchar(max) = (SELECT STRING_AGG(CONCAT(N'DBCC SHRINKFILE (', file_id, N', 1) WITH NO_INFOMSGS;'), N' ') FROM sys.database_files WHERE type = 1);"
+    & $line 'EXEC (@shrink);'
+    & $line "IF @model <> N'SIMPLE' BEGIN DECLARE @back nvarchar(200) = CONCAT(N'ALTER DATABASE CURRENT SET RECOVERY ', @model, N';'); EXEC (@back); END;"
+    foreach ($k in $script:TcMaskLists.Keys) { & $line "DROP TABLE #tc_$k;" }
+    & $line "PRINT N'Masking complete.';"
+
+    $text = $sb.ToString()
+    if ($OutFile) {
+        [IO.File]::WriteAllText($OutFile, $text, (New-Object Text.UTF8Encoding $true))
+        Write-Host "Wrote $OutFile ($colCount columns in $($updates.Count) tables). Review it, then pass it to New-SqlThinCloneImage -PostRestoreScript."
+        return
+    }
+    $text
+}
+
+#endregion
+
+Export-ModuleMember -Function New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage, Publish-SqlThinCloneImage, New-SqlThinCloneMaskScript

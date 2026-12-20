@@ -3,14 +3,14 @@
 #   on SQL1:  powershell -ExecutionPolicy Bypass -File \\VBoxSvr\SqlThinClone\demo\Start-CrossHostDemo.ps1 -Part Setup
 #   on SQL2:  powershell -ExecutionPolicy Bypass -File \\VBoxSvr\SqlThinClone\demo\Start-CrossHostDemo.ps1 -Part Test
 #   on SQL1:  powershell -ExecutionPolicy Bypass -File \\VBoxSvr\SqlThinClone\demo\Start-CrossHostDemo.ps1 -Part Cleanup
-# Builds a small AdventureWorks image on SQL1, publishes it to \\SQL1\SqlImages, clones it on both servers,
+# Builds an image from a small backup on SQL1 (default: the 2 GB CloneTest test database), publishes it to \\SQL1\SqlImages, clones it on both servers,
 # then cuts SQL1's network while SQL2's clone is in use to see what really happens.
 param(
     [Parameter(Mandatory)][ValidateSet('Setup', 'Test', 'Cleanup')][string]$Part,
-    [string]$ImageName = 'AWL',
+    [string]$ImageName = 'CloneTest',
     [string]$Library = '\\SQL1\SqlImages',
     [string]$Root = 'S:\SqlThinClone',
-    [string]$BackupPath = 'S:\Backups\AdventureWorks2022.bak'
+    [string]$BackupPath = 'S:\Backups\CloneTest.bak'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -56,7 +56,14 @@ function Result([bool]$ok, [string]$text) {
 function Show-Library { Get-SqlThinClone -Library $Library | Format-Table Kind, Name, Image, SizeMB, Clones -AutoSize }
 # A cold read of the biggest table: emptying the buffer pool forces SQL Server to read the clone's disk,
 # and pages the clone hasn't changed come from the image on SQL1.
-$coldRead = 'CHECKPOINT; DBCC DROPCLEANBUFFERS WITH NO_INFOMSGS; SELECT COUNT_BIG(*) FROM Sales.SalesOrderDetail WITH (INDEX(0));'
+$coldRead = @'
+CHECKPOINT; DBCC DROPCLEANBUFFERS WITH NO_INFOMSGS;
+DECLARE @t nvarchar(300) = (SELECT TOP (1) QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
+    FROM sys.tables t JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+    GROUP BY t.schema_id, t.name ORDER BY SUM(p.rows) DESC);
+DECLARE @sql nvarchar(400) = N'SELECT COUNT_BIG(*) FROM ' + @t + N' WITH (INDEX(0));';
+EXEC (@sql);
+'@
 
 Write-Host " Running as $(whoami) on $env:COMPUTERNAME; SQL Server sees you as $(Q master 'SELECT SUSER_SNAME()')." -ForegroundColor Gray
 
@@ -66,7 +73,7 @@ switch ($Part) {
         Get-SmbShareAccess SqlImages | Format-Table AccountName, AccessRight -AutoSize
         Show-Library
 
-        Step '2. Build a local image' 'AdventureWorks2022, restored once into a read-only VHDX on SQL1 (about 15 seconds).'
+        Step '2. Build a local image' "$BackupPath, restored once into a read-only VHDX on SQL1 (about 30 seconds for CloneTest)."
         if (Get-SqlThinClone -Root $Root | Where-Object { $_.Kind -eq 'Image' -and $_.Name -eq $ImageName }) {
             Write-Host " Image '$ImageName' already exists; reusing it." -ForegroundColor Yellow
         } else {
@@ -96,7 +103,7 @@ switch ($Part) {
         Result (Test-Path "$Library\$ImageName.json") 'library manifest is reachable from SQL2'
         Show-Library
 
-        Step "2. Clone on SQL2 from the same image" "Clone '$c2'. Last time the first clone here took 43 s against 6 s on SQL1; watch the time."
+        Step "2. Clone on SQL2 from the same image" "Clone '$c2'. In the last test the first clone here took 17 s against 7 s on SQL1; watch the time."
         Timed { New-SqlThinClone -Name $c2 -ImageName $ImageName -Library $Library -SqlInstance . -Root $Root -Execute }
         Result ((Q master "SELECT state_desc FROM sys.databases WHERE name = N'$c2'") -eq 'ONLINE') "$c2 is online on SQL2"
         Show-Library
@@ -113,7 +120,7 @@ switch ($Part) {
         catch { Result $true "opening the file for writing was refused ($($_.Exception.GetBaseException().Message.Trim()))" }
         Write-Host ' Note: a Domain Admin could still clear the read-only flag by hand. Locking that down is a share-permission job.' -ForegroundColor Gray
 
-        Step '5. Baseline read' "A cold read of Sales.SalesOrderDetail in $c2. Its pages come from the image on SQL1, over the network."
+        Step '5. Baseline read' "A cold read of the biggest table in $c2. Its pages come from the image on SQL1, over the network."
         Timed { Write-Host " Rows: $(Q $c2 $coldRead)" }
 
         Step '6. FAILURE TEST: cut SQL1 off the network' 'This is the real test. Nobody knows the answer yet, including me.'
