@@ -278,6 +278,19 @@ $results = & $module {
     Check 'the start-up script is valid PowerShell' { $e = $null; [void][Management.Automation.Language.Parser]::ParseInput($startup, [ref]$null, [ref]$e); -not $e }
     Check 'the start-up script quotes paths with apostrophes' { $startup -match [regex]::Escape("Import-Module 'C:\Program Files\Mod''s\SqlThinClone.psd1'") -and $startup -match [regex]::Escape("-Root 'S:\Thin''Clone' -WaitSeconds 300 -Execute") }
     Check 'the start-up script logs to the root and exits 1 on failure' { $startup -match 'Start-Transcript' -and $startup -match [regex]::Escape("logs\remount-") -and $startup -match 'exit 1' }
+    Check 'the start-up script keeps no log for a run that changed nothing, and prunes old logs' { $startup -match [regex]::Escape("-notin 'Already fine'") -and $startup -match 'Remove-Item -LiteralPath \$log' -and $startup -match 'AddDays\(-30\)' }
+    function Act($s, $m) { $a = Get-TcRemountAction -State $s -Attached $m -Mounted $m; "$($a.Mount)/$($a.Database)" }
+    Check 'remount after a restart: reattach and bring a RECOVERY_PENDING database online' { (Act 'RECOVERY_PENDING' $false) -eq 'True/Online' }
+    Check 'remount: a SUSPECT database is brought online too' { (Act 'SUSPECT' $true) -eq 'False/Online' }
+    Check 'remount: a missing database is attached' { (Act 'MISSING' $false) -eq 'True/Attach' }
+    Check 'remount: a healthy clone is left alone' { (Act 'ONLINE' $true) -eq 'False/None' }
+    Check 'remount: an ONLINE database whose disk vanished is remounted and cycled' { (Act 'ONLINE' $false) -eq 'True/Online' }
+    Check 'remount: a database someone took OFFLINE stays offline, its disk still remounted' { (Act 'OFFLINE' $false) -eq 'True/Leave' -and (Act 'OFFLINE' $true) -eq 'False/Leave' }
+    Check 'remount: RESTORING, RECOVERING and EMERGENCY are left to SQL Server or the DBA' { (@('RESTORING', 'RECOVERING', 'EMERGENCY' | ForEach-Object { Act $_ $true }) -join ',') -eq 'False/Leave,False/Leave,False/Leave' }
+    Check 'a dropped disk under an ONLINE database is recognised from SQL Server''s error' { (Test-TcStaleHandleError 'The operating system returned error 21(The device is not ready.) to SQL Server during a read') -and (Test-TcStaleHandleError 'returned error 433(A device which does not exist was specified.)') -and -not (Test-TcStaleHandleError 'Login failed for user') -and -not (Test-TcStaleHandleError 'error 2100 in routine') }
+    Check 'a clone stays flagged until SQL Server has restarted after it was flagged' { -not (Test-TcRestartedSince -MarkedAt '2026-12-21 10:30' -SqlStartedAt '2026-12-21 08:00') -and (Test-TcRestartedSince -MarkedAt '2026-12-21 10:30' -SqlStartedAt '2026-12-21 10:41') }
+    Check 'the service behind an instance name' { (@('.', '(local)', 'SQL2', 'tcp:SQL2,1433', 'SQL2\MSSQLSERVER', '.\DEV', 'SQL2\DEV' | ForEach-Object { Get-TcSqlServiceName $_ }) -join ',') -eq 'MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQL$DEV,MSSQL$DEV' }
+    Check 'the start-up script passes -RestartSqlServer only when asked' { $startup -notmatch 'RestartSqlServer' -and ((Get-TcStartupScript -ModulePath 'C:\m.psd1' -Root 'S:\r' -RestartSqlServer) -match [regex]::Escape("-WaitSeconds 600 -RestartSqlServer -Execute")) }
     $replay = @(Get-TcLogReplayLines -Path 'S:\x\c.vhdx')
     Check 'after a power cut, diskpart replays the disk log by attaching then detaching' { $replay.Count -eq 3 -and $replay[0] -eq 'select vdisk file="S:\x\c.vhdx"' -and $replay[1] -eq 'attach vdisk' -and $replay[2] -eq 'detach vdisk' }
     Check 'the start-up task refuses an account that is not a gMSA' { try { Register-SqlThinCloneStartupTask -Account 'RAF\claude' -SqlInstance . 6>$null; $false } catch { $_.Exception.Message -match 'gMSA' } }

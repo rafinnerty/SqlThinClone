@@ -1104,6 +1104,60 @@ function Get-TcOnlineSql {
     "ALTER DATABASE $q SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE $q SET ONLINE;"
 }
 
+function Get-TcRemountAction {
+    # What a remount does for one clone, from its database state and whether its disk is attached and mounted.
+    # Only states a lost disk causes are repaired. OFFLINE is someone's choice, and RECOVERING, RESTORING and
+    # EMERGENCY are SQL Server or a person part-way through something: the disk is remounted if needed, and the
+    # database is left as it is. That makes the command safe to run every few minutes.
+    param([Parameter(Mandatory)][string]$State, [bool]$Attached, [bool]$Mounted)
+    $mount = -not $Mounted
+    $db = switch ($State) {
+        'MISSING' { 'Attach' }
+        { $_ -in 'RECOVERY_PENDING', 'SUSPECT' } { 'Online' }
+        'ONLINE' { if ($mount) { 'Online' } else { 'None' } }
+        default { 'Leave' }
+    }
+    [pscustomobject]@{ Mount = $mount; Database = $db }
+}
+
+function Test-TcStaleHandleError {
+    # SQL Server's errors when it still holds files on a disk Windows has dropped (a library share went away
+    # while the database stayed ONLINE): OS error 21 "device is not ready" or 433 "device which does not exist".
+    param([string]$Message)
+    $Message -match 'error 21\b|error 433\b|device is not ready|device which does not exist'
+}
+
+function Test-TcRestartedSince {
+    # True when SQL Server started after the clone was found needing a restart.
+    param([Parameter(Mandatory)][datetime]$MarkedAt, [Parameter(Mandatory)][datetime]$SqlStartedAt)
+    $SqlStartedAt -gt $MarkedAt
+}
+
+function Get-TcSqlServiceName {
+    # The Windows service behind a local instance name: '.', '(local)', 'localhost' or the host name for the
+    # default instance (MSSQLSERVER); 'host\NAME' for a named one (MSSQL$NAME).
+    param([Parameter(Mandatory)][string]$SqlInstance)
+    $i = $SqlInstance -replace '^tcp:' -replace ',\d+$'
+    if ($i -match '\\(.+)$' -and $Matches[1] -ne 'MSSQLSERVER') { 'MSSQL$' + $Matches[1] } else { 'MSSQLSERVER' }
+}
+
+function Restart-TcSqlService {
+    # Restarts the instance's service and starts again whatever depended on it and was running (SQL Agent).
+    param([Parameter(Mandatory)][string]$SqlInstance)
+    $name = Get-TcSqlServiceName $SqlInstance
+    $deps = @((Get-Service -Name $name -ErrorAction Stop).DependentServices | Where-Object Status -eq 'Running')
+    Restart-Service -Name $name -Force -ErrorAction Stop
+    foreach ($d in $deps) { Start-Service -Name $d.Name -ErrorAction SilentlyContinue }
+}
+
+function Test-TcSqlReady {
+    # True once SQL Server accepts a connection. Catches its own failure so a wait loop doesn't fill the
+    # start-up log with errors.
+    param([Parameter(Mandatory)][string]$SqlInstance)
+    $conn = New-Object System.Data.SqlClient.SqlConnection "Data Source=$SqlInstance;Initial Catalog=master;Integrated Security=True;Application Name=SqlThinClone;Connect Timeout=5"
+    try { $conn.Open(); $true } catch { $false } finally { $conn.Dispose() }
+}
+
 function Get-TcDatabaseState {
     param([string]$SqlInstance, [string]$Database)
     $row = @(Invoke-TcSql -SqlInstance $SqlInstance -Query "SELECT state_desc FROM sys.databases WHERE name = $(ConvertTo-TcSqlString $Database);")
@@ -1139,34 +1193,45 @@ function Mount-SqlThinClone {
         Windows does not remember disks attached with Mount-DiskImage, so after a restart every clone's disk is
         detached and SQL Server marks its database RECOVERY_PENDING. This reattaches each of this host's clones,
         puts it back on its mount folder and brings the database online. Clones that are already fine are left
-        alone. Nothing is lost by a restart: a clone's data is all in its differencing file.
+        alone, and so is a database someone took OFFLINE (its disk is still remounted), so it is safe to run
+        on a schedule. Nothing is lost by a restart: a clone's data is all in its differencing file.
 
         Each clone is handled on its own, so one failure doesn't stop the others; the command throws at the end
         if any clone could not be brought back.
     .PARAMETER WaitSeconds
         How long to wait for SQL Server to accept connections and for each image file (including one on a
         library share) to become reachable. Used by the start-up task; 0 means don't wait.
+    .PARAMETER RestartSqlServer
+        If a library share went away while a clone's database stayed ONLINE, SQL Server keeps the dropped disk's
+        files open and only a restart of its service lets go of them. By default the clone is reported as
+        needing that restart on every run until it happens. With this switch the service (and SQL Agent) is
+        restarted automatically, which disconnects every database on the instance: use it only on a server
+        that is there for clones.
     .EXAMPLE
         Mount-SqlThinClone -Root S:\SqlThinClone
         Dry run: shows which clones need remounting and what would be done.
     #>
     [CmdletBinding()]
-    param([string]$Root = $script:DefaultRoot, [string]$Name, [int]$WaitSeconds = 0, [switch]$Execute)
+    param([string]$Root = $script:DefaultRoot, [string]$Name, [int]$WaitSeconds = 0, [switch]$RestartSqlServer, [switch]$Execute)
     $catalog = Read-TcCatalog $Root
+    $markers = Join-Path $Root 'restart-needed'
     $hostName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
     $targets = @(Get-TcRemountTargets -Catalog $catalog -HostName $hostName -Name $Name)
     if ($Name -and -not $targets.Count) { throw "No clone named '$Name' for this host in $Root." }
     if (-not $targets.Count) { Write-Host "No clones for $hostName in $Root; nothing to remount."; return }
 
     foreach ($inst in @($targets.SqlInstance | Select-Object -Unique)) {
-        if ($WaitSeconds -gt 0 -and -not (Wait-TcCondition -Seconds $WaitSeconds -What "SQL Server $inst" -Test { [void](Invoke-TcSql -SqlInstance $inst -Query 'SELECT 1 AS ok;'); $true })) {
+        if ($WaitSeconds -gt 0 -and -not (Wait-TcCondition -Seconds $WaitSeconds -What "SQL Server $inst" -Test { Test-TcSqlReady $inst })) {
             throw "SQL Server $inst did not accept connections within $WaitSeconds s."
         }
     }
 
     $results = [Collections.Generic.List[object]]::new(); $failed = 0
+    $needRestart = [Collections.Generic.List[object]]::new()
+    $staleMessage = { param($c) "SQL Server still has the files of the disk Windows dropped open, so it can't take $($c.Database) offline or read it. The disk is remounted: restart the SQL Server service and the database comes back by itself (or use -RestartSqlServer)." }
     foreach ($clone in $targets) {
         $before = 'unknown'
+        $marker = Join-Path $markers "$($clone.Name).txt"
         try {
             Assert-TcLocalInstance $clone.SqlInstance
             if ($WaitSeconds -gt 0 -and -not (Wait-TcCondition -Seconds $WaitSeconds -What "image file $($clone.ParentPath)" -Test { Test-Path -LiteralPath $clone.ParentPath })) {
@@ -1179,33 +1244,72 @@ function Mount-SqlThinClone {
             $mounted = $attached -and (Test-Path -LiteralPath $dbFolder)
             $before = Get-TcDatabaseState $clone.SqlInstance $clone.Database
 
+            $action = Get-TcRemountAction -State $before -Attached $attached -Mounted $mounted
+            # A clone found earlier with SQL Server holding the dropped disk stays that way until SQL Server restarts.
+            $pending = $false
+            if (Test-Path -LiteralPath $marker) {
+                $started = [datetime](@(Invoke-TcSql -SqlInstance $clone.SqlInstance -Query 'SELECT sqlserver_start_time AS t FROM sys.dm_os_sys_info;')[0].t)
+                if (Test-TcRestartedSince -MarkedAt (Get-Item -LiteralPath $marker).LastWriteTime -SqlStartedAt $started) {
+                    Write-Host "Clone '$($clone.Name)': SQL Server has restarted since it lost the disk, so it is clear."
+                    if ($Execute) { Remove-Item -LiteralPath $marker }
+                }
+                else { $pending = $true; if ($action.Database -eq 'Online') { $action.Database = 'None' } }
+            }
             $steps = @()
-            if (-not $mounted) {
+            if ($action.Mount) {
                 $steps += New-TcStep $(if ($attached) { 'Put the clone disk back on its mount folder' } else { 'Reattach the clone disk and mount it' }) "$($clone.VhdPath) -> $($clone.MountPath)" {
                     Mount-TcVhd -VhdPath $clone.VhdPath -MountPath $clone.MountPath
                 }
             }
-            if ($before -eq 'MISSING') {
+            if ($action.Database -eq 'Attach') {
                 $attachSql = Get-TcAttachSql -Database $clone.Database -Layout (Get-TcCloneLayout $clone $catalog) -DbFolder $dbFolder
                 $steps += New-TcStep 'Attach the database' $attachSql { Invoke-TcSql -SqlInstance $clone.SqlInstance -Query $attachSql -NonQuery }
             }
-            elseif ($before -ne 'ONLINE' -or -not $mounted) {
+            elseif ($action.Database -eq 'Online') {
                 $onlineSql = Get-TcOnlineSql $clone.Database
                 $steps += New-TcStep "Bring the database online (it is $before)" $onlineSql { Invoke-TcSql -SqlInstance $clone.SqlInstance -Query $onlineSql -NonQuery }
             }
-            if (-not $steps.Count) {
-                Write-Host "Clone '$($clone.Name)': already mounted and online."
-                $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = $before; Result = 'Already fine' }); continue
+            if ($pending) {
+                if ($steps.Count) { Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Remount clone '$($clone.Name)'" }
+                $needRestart.Add($clone); throw (& $staleMessage $clone)
             }
-            Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Remount clone '$($clone.Name)' (database $($clone.Database) is $before)"
+            if (-not $steps.Count) {
+                $what = if ($action.Database -eq 'Leave') { "Left $before" } else { 'Already fine' }
+                Write-Host "Clone '$($clone.Name)': mounted, database $before; nothing to do."
+                $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = $before; Result = $what }); continue
+            }
+            try { Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "Remount clone '$($clone.Name)' (database $($clone.Database) is $before)" }
+            catch {
+                if (-not (Test-TcStaleHandleError $_.Exception.Message)) { throw }
+                New-Item -ItemType Directory -Path $markers -Force | Out-Null
+                Set-Content -LiteralPath $marker -Value "$(Get-Date -Format s) $($clone.SqlInstance) $($clone.Database): $($_.Exception.Message)"
+                $needRestart.Add($clone); throw (& $staleMessage $clone)
+            }
             $after = if ($Execute) { Get-TcDatabaseState $clone.SqlInstance $clone.Database } else { $before }
-            if ($Execute -and $after -ne 'ONLINE') { throw "The database is $after after remounting." }
-            $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = $after; Result = $(if ($Execute) { 'Remounted' } else { 'Dry run' }) })
+            if ($Execute -and $action.Database -ne 'Leave' -and $after -ne 'ONLINE') { throw "The database is $after after remounting." }
+            $done = if (-not $Execute) { 'Dry run' } elseif ($action.Database -eq 'Leave') { "Remounted, left $after" } else { 'Remounted' }
+            $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = $after; Result = $done })
         }
         catch {
             $failed++
             Write-Warning "Clone '$($clone.Name)': $($_.Exception.Message)"
             $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = 'unknown'; Result = "Failed: $($_.Exception.Message)" })
+        }
+    }
+    if ($needRestart.Count -and $RestartSqlServer -and $Execute) {
+        foreach ($inst in @($needRestart.SqlInstance | Select-Object -Unique)) {
+            Write-Host "Restarting the SQL Server service for $inst ($(Get-TcSqlServiceName $inst)) so it lets go of the dropped disk..."
+            Restart-TcSqlService $inst
+            if (-not (Wait-TcCondition -Seconds 300 -What "SQL Server $inst" -Test { Test-TcSqlReady $inst })) { Write-Warning "SQL Server $inst did not come back within 300 s."; continue }
+            foreach ($c in @($needRestart | Where-Object SqlInstance -eq $inst)) {
+                $state = Get-TcDatabaseState $c.SqlInstance $c.Database
+                $row = $results | Where-Object Name -eq $c.Name | Select-Object -First 1
+                if ($state -eq 'ONLINE') {
+                    Remove-Item -LiteralPath (Join-Path $markers "$($c.Name).txt") -ErrorAction SilentlyContinue
+                    $row.After = $state; $row.Result = 'Remounted, SQL Server restarted'; $failed--
+                }
+                else { $row.After = $state }
+            }
         }
     }
     $results
@@ -1214,28 +1318,36 @@ function Mount-SqlThinClone {
 
 function Get-TcStartupScript {
     # The PowerShell the start-up task runs. It is passed with -EncodedCommand, so paths need no shell quoting.
-    param([Parameter(Mandatory)][string]$ModulePath, [Parameter(Mandatory)][string]$Root, [int]$WaitSeconds = 600)
+    param([Parameter(Mandatory)][string]$ModulePath, [Parameter(Mandatory)][string]$Root, [int]$WaitSeconds = 600, [switch]$RestartSqlServer)
     $m = $ModulePath.Replace("'", "''"); $r = $Root.Replace("'", "''")
+    $restart = if ($RestartSqlServer) { ' -RestartSqlServer' } else { '' }
     @"
 `$ErrorActionPreference = 'Stop'
 `$log = Join-Path '$r' ('logs\remount-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 Start-Transcript -LiteralPath `$log | Out-Null
-try { Import-Module '$m' -Force; Mount-SqlThinClone -Root '$r' -WaitSeconds $WaitSeconds -Execute | Format-Table -AutoSize | Out-String -Width 200 }
+try { Import-Module '$m' -Force; `$results = @(Mount-SqlThinClone -Root '$r' -WaitSeconds $WaitSeconds$restart -Execute); `$results | Format-Table -AutoSize | Out-String -Width 200 }
 catch { Write-Output "FAILED: `$(`$_.Exception.Message)"; Stop-Transcript | Out-Null; exit 1 }
 Stop-Transcript | Out-Null
+# Runs that changed nothing keep no log; logs older than 30 days are removed.
+if (-not @(`$results | Where-Object { `$_.Result -notin 'Already fine' -and `$_.Result -notlike 'Left *' }).Count) { Remove-Item -LiteralPath `$log -ErrorAction SilentlyContinue }
+Get-ChildItem -LiteralPath (Join-Path '$r' 'logs') -Filter 'remount-*.log' | Where-Object LastWriteTime -lt (Get-Date).AddDays(-30) | Remove-Item -ErrorAction SilentlyContinue
 "@
 }
 
 function Register-SqlThinCloneStartupTask {
     <#
     .SYNOPSIS
-        Creates a scheduled task that runs Mount-SqlThinClone at every start-up, as a group managed service account.
+        Creates a scheduled task that runs Mount-SqlThinClone after every start-up and every 5 minutes, as a group managed service account.
     .DESCRIPTION
         The account needs to attach disks (local Administrators), to bring databases online and attach them
         (a SQL login with ALTER ANY DATABASE, CREATE ANY DATABASE and VIEW SERVER STATE), to read the catalog and
         write logs under the root, and, for clones of a library image, to read the share. A gMSA suits this: Windows
         manages its password, and this host must be allowed to retrieve it (New-ADServiceAccount
         -PrincipalsAllowedToRetrieveManagedPassword). Logs go to <Root>\logs.
+    .PARAMETER RestartSqlServer
+        Lets the task restart the SQL Server service when that is the only way to bring a clone back (a library
+        share went away while its database stayed ONLINE; see Mount-SqlThinClone). It disconnects every database
+        on the instance, so use it only on a server that is there for clones.
     .EXAMPLE
         Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_thinclone$' -SqlInstance . -Root S:\SqlThinClone
     #>
@@ -1247,6 +1359,7 @@ function Register-SqlThinCloneStartupTask {
         [int]$WaitSeconds = 600,
         [string]$ModulePath = (Join-Path $PSScriptRoot 'SqlThinClone.psd1'),
         [string]$TaskName = 'SqlThinClone remount',
+        [switch]$RestartSqlServer,
         [switch]$Execute
     )
     if ($Account -notmatch '^[^\\]+\\[^\\]+\$$') { throw "Account '$Account' should be a gMSA in DOMAIN\name$ form, such as RAF\gmsa_thinclone$." }
@@ -1256,7 +1369,7 @@ function Register-SqlThinCloneStartupTask {
     Assert-TcLocalInstance $SqlInstance
 
     $logs = Join-Path $Root 'logs'
-    $script = Get-TcStartupScript -ModulePath $ModulePath -Root $Root -WaitSeconds $WaitSeconds
+    $script = Get-TcStartupScript -ModulePath $ModulePath -Root $Root -WaitSeconds $WaitSeconds -RestartSqlServer:$RestartSqlServer
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
     $login = ConvertTo-TcQuotedName $Account
     $loginSql = "IF SUSER_ID($(ConvertTo-TcSqlString $Account)) IS NULL CREATE LOGIN $login FROM WINDOWS; GRANT ALTER ANY DATABASE, CREATE ANY DATABASE, VIEW SERVER STATE TO $login;"
@@ -1275,14 +1388,18 @@ function Register-SqlThinCloneStartupTask {
             $out = & icacls.exe $logs /grant "${Account}:(OI)(CI)M" 2>&1
             if ($LASTEXITCODE -ne 0) { throw "icacls failed: $($out -join ' ')" }
         }
-        New-TcStep "Register the task '$TaskName' to run 1, 5 and 15 minutes after start-up as $Account" "Runs (encoded):`n$script" {
+        New-TcStep "Register the task '$TaskName' to run 1 minute after start-up and every 5 minutes, as $Account" "Runs (encoded):`n$script" {
             $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
-            # A gMSA logon needs the domain controller, which may not be reachable yet at start-up, and a logon
-            # failure isn't retried by RestartCount. So try at 1, 5 and 15 minutes: later runs find the clones
-            # already online and change nothing.
-            $trigger = foreach ($delay in 'PT1M', 'PT5M', 'PT15M') { $t = New-ScheduledTaskTrigger -AtStartup; $t.Delay = $delay; $t }
+            # 1 minute after start-up, and every 5 minutes from now on. The 5-minute timer catches a start-up
+            # run whose gMSA logon failed because the domain controller wasn't reachable yet (Windows doesn't
+            # retry a failed logon), and clones of a library image whose disk dropped while the share was down.
+            # It is a timer of its own because a start-up trigger's repeats only begin after the next restart.
+            # Healthy clones are skipped.
+            $atStartup = New-ScheduledTaskTrigger -AtStartup
+            $atStartup.Delay = 'PT1M'
+            $trigger = @($atStartup, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)))
             $principal = New-ScheduledTaskPrincipal -UserId $Account -LogonType Password -RunLevel Highest
-            $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -StartWhenAvailable
+            $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -StartWhenAvailable -MultipleInstances IgnoreNew
             Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Remounts SqlThinClone clones and brings their databases online after a restart.' -Force -ErrorAction Stop | Out-Null
         }
     )
