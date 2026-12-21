@@ -310,14 +310,14 @@ $results = & $module {
     Check "suspend and the watcher pick only this host's clones of library images" { (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1').Name -join ',') -eq 'l1,l2' }
     Check 'they can be narrowed to one library, with or without a trailing slash' { (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1' -Library '\\G\Other').Name -join ',') -eq 'l2' -and (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1' -Library '\\F\Lib\').Name -join ',') -eq 'l1' }
     $wRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-w-" + [guid]::NewGuid().ToString('N'))
-    Check 'suspend with no library clones does nothing and says so' { $o = Suspend-SqlThinClone -Root $wRoot 6>&1 | Out-String; $o -match 'nothing to suspend' -and -not (Test-Path -LiteralPath $wRoot) }
-    Check 'the watcher with nothing to watch does a round and stops' { $o = Watch-SqlThinCloneLibrary -Root $wRoot -MaxChecks 1 6>&1 | Out-String; -not $o.Trim() -and -not (Test-Path -LiteralPath $wRoot) }
+    Check 'suspend with no library clones does nothing and says so' { $o = Suspend-SqlThinClone -Root $wRoot 6>&1 | Out-String -Width 4096; $o -match 'nothing to suspend' -and -not (Test-Path -LiteralPath $wRoot) }
+    Check 'the watcher with nothing to watch does a round and stops' { $o = Watch-SqlThinCloneLibrary -Root $wRoot -MaxChecks 1 6>&1 | Out-String -Width 4096; -not $o.Trim() -and -not (Test-Path -LiteralPath $wRoot) }
     New-Item -ItemType Directory -Path $wRoot | Out-Null
     $hn = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
     [pscustomobject]@{ Images = @(); Clones = @([pscustomobject]@{ Name = 'w1'; Image = 'AW'; HostName = $hn; Library = '\\192.0.2.1\Lib'; ParentPath = '\\192.0.2.1\Lib\AW.vhdx'; SqlInstance = '.'; Database = 'w1' }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $wRoot 'catalog.json')
     Check 'the watcher acts once a share has missed enough checks in a row, not before' {
-        $one = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 1 6>&1 | Out-String
-        $two = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 2 -IntervalSeconds 0 6>&1 | Out-String
+        $one = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 1 6>&1 | Out-String -Width 4096
+        $two = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 2 -IntervalSeconds 0 6>&1 | Out-String -Width 4096
         $one -notmatch 'taking its clones offline' -and $two -match 'not answered 2 checks in a row' -and -not (Test-Path -LiteralPath (Join-Path $wRoot 'suspended'))
     }
     Remove-Item -LiteralPath $wRoot -Recurse -Force
@@ -333,7 +333,7 @@ $results = & $module {
     Check 'a wait that passes returns at once' { Wait-TcCondition -Seconds 30 -What 'x' -Test { $true } }
     Check 'a wait that never passes gives up' { -not (Wait-TcCondition -Seconds 0 -What 'x' -Test { $false } 6>$null) }
     $emptyRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-rm-" + [guid]::NewGuid().ToString('N'))
-    Check 'remount with no clones does nothing and says so' { $o = Mount-SqlThinClone -Root $emptyRoot 6>&1 | Out-String; $o -match 'nothing to remount' -and -not (Test-Path -LiteralPath $emptyRoot) }
+    Check 'remount with no clones does nothing and says so' { $o = Mount-SqlThinClone -Root $emptyRoot 6>&1 | Out-String -Width 4096; $o -match 'nothing to remount' -and -not (Test-Path -LiteralPath $emptyRoot) }
 
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }
