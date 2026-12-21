@@ -264,6 +264,32 @@ $results = & $module {
     }
     finally { Remove-Item -LiteralPath $mdir -Recurse -Force -ErrorAction SilentlyContinue }
 
+    Write-Host 'Remount after a restart'
+    $cat = [pscustomobject]@{ Images = @(); Clones = @(
+            [pscustomobject]@{ Name = 'a'; HostName = 'SQL1' }
+            [pscustomobject]@{ Name = 'b'; HostName = 'SQL2' }
+            [pscustomobject]@{ Name = 'old' }
+        ) }
+    Check "remount picks this host's clones and older records with no host" { (@(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1').Name -join ',') -eq 'a,old' }
+    Check 'remount can pick one clone by name' { (@(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1' -Name 'old').Name -join ',') -eq 'old' }
+    Check "remount ignores another host's clone even by name" { @(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1' -Name 'b').Count -eq 0 }
+    Check 'bringing a database online takes it offline first, with quoting' { (Get-TcOnlineSql 'dev]x') -eq 'ALTER DATABASE [dev]]x] SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE [dev]]x] SET ONLINE;' }
+    $startup = Get-TcStartupScript -ModulePath "C:\Program Files\Mod's\SqlThinClone.psd1" -Root "S:\Thin'Clone" -WaitSeconds 300
+    Check 'the start-up script is valid PowerShell' { $e = $null; [void][Management.Automation.Language.Parser]::ParseInput($startup, [ref]$null, [ref]$e); -not $e }
+    Check 'the start-up script quotes paths with apostrophes' { $startup -match [regex]::Escape("Import-Module 'C:\Program Files\Mod''s\SqlThinClone.psd1'") -and $startup -match [regex]::Escape("-Root 'S:\Thin''Clone' -WaitSeconds 300 -Execute") }
+    Check 'the start-up script logs to the root and exits 1 on failure' { $startup -match 'Start-Transcript' -and $startup -match [regex]::Escape("logs\remount-") -and $startup -match 'exit 1' }
+    $replay = @(Get-TcLogReplayLines -Path 'S:\x\c.vhdx')
+    Check 'after a power cut, diskpart replays the disk log by attaching then detaching' { $replay.Count -eq 3 -and $replay[0] -eq 'select vdisk file="S:\x\c.vhdx"' -and $replay[1] -eq 'attach vdisk' -and $replay[2] -eq 'detach vdisk' }
+    Check 'the start-up task refuses an account that is not a gMSA' { try { Register-SqlThinCloneStartupTask -Account 'RAF\claude' -SqlInstance . 6>$null; $false } catch { $_.Exception.Message -match 'gMSA' } }
+    Check 'the start-up task refuses a module in a temporary folder' {
+        $tmpMod = Join-Path ([IO.Path]::GetTempPath()) 'x.psd1'; Set-Content -LiteralPath $tmpMod -Value '@{}'
+        try { Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_x$' -SqlInstance . -ModulePath $tmpMod 6>$null; $false } catch { $_.Exception.Message -match 'temporary' } finally { Remove-Item -LiteralPath $tmpMod }
+    }
+    Check 'a wait that passes returns at once' { Wait-TcCondition -Seconds 30 -What 'x' -Test { $true } }
+    Check 'a wait that never passes gives up' { -not (Wait-TcCondition -Seconds 0 -What 'x' -Test { $false } 6>$null) }
+    $emptyRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-rm-" + [guid]::NewGuid().ToString('N'))
+    Check 'remount with no clones does nothing and says so' { $o = Mount-SqlThinClone -Root $emptyRoot 6>&1 | Out-String; $o -match 'nothing to remount' -and -not (Test-Path -LiteralPath $emptyRoot) }
+
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }
 
