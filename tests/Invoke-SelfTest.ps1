@@ -203,7 +203,7 @@ $results = & $module {
         Remove-SqlThinCloneImage -Name SO2013 -Library $lib 6>$null
         Check 'a dry-run library removal keeps everything' { (Test-Path -LiteralPath $lp.Vhd) -and (Test-Path -LiteralPath $lp.Manifest) }
         Remove-SqlThinCloneImage -Name SO2013 -Library $lib -Execute 6>$null
-        Check 'with -Execute the image, manifest and empty marker folder are gone' { @(Get-ChildItem -LiteralPath $lib -Force).Count -eq 0 }
+        Check 'with -Execute the image, manifest and empty marker folder are gone' { @(Get-ChildItem -LiteralPath $lib -Force | Where-Object Name -ne '.sqlthinclone.lock').Count -eq 0 }
         Check 'the local image is untouched' { Test-Path -LiteralPath $imgFile }
     }
     finally {
@@ -314,7 +314,7 @@ $results = & $module {
     Check 'the watcher with nothing to watch does a round and stops' { $o = Watch-SqlThinCloneLibrary -Root $wRoot -MaxChecks 1 6>&1 | Out-String; -not $o.Trim() -and -not (Test-Path -LiteralPath $wRoot) }
     New-Item -ItemType Directory -Path $wRoot | Out-Null
     $hn = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
-    [pscustomobject]@{ Images = @(); Clones = @([pscustomobject]@{ Name = 'w1'; HostName = $hn; Library = '\\192.0.2.1\Lib'; ParentPath = '\\192.0.2.1\Lib\AW.vhdx'; SqlInstance = '.'; Database = 'w1' }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $wRoot 'catalog.json')
+    [pscustomobject]@{ Images = @(); Clones = @([pscustomobject]@{ Name = 'w1'; Image = 'AW'; HostName = $hn; Library = '\\192.0.2.1\Lib'; ParentPath = '\\192.0.2.1\Lib\AW.vhdx'; SqlInstance = '.'; Database = 'w1' }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $wRoot 'catalog.json')
     Check 'the watcher acts once a share has missed enough checks in a row, not before' {
         $one = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 1 6>&1 | Out-String
         $two = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 2 -IntervalSeconds 0 6>&1 | Out-String

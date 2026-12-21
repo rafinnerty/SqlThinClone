@@ -4,7 +4,18 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
-> **Status: v0.4, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (126 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, clones on a second server from a shared image, masked images, and clones surviving restarts and power cuts; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
+> **v0.5.0 reliability preview.** The [Windows lab results](#lab-results) include live SQL Server and VHDX tests for v0.5. SQL2 also passed the cross-host clone lifecycle test using an image on SQL1. This is an independent project and is unaffiliated with Redgate.
+
+## Upgrading to v0.5
+
+Stop other writers and scheduled tasks before upgrading. Back up each catalog and the library metadata. Upgrade **all** writers and restart any running watcher with the new module before resuming operations. A v0.4 writer ignores the new locks and reservation states. Existing catalog entries without a state are treated as ready. The first successful write adds schema version 1.
+
+Use one absolute local root per host and a separate, trusted library directory. Keep the same paths when running under a scheduled account. Restrict write access to module files, catalog, task scripts and library metadata to trusted operators and the accounts that need it. The module does not harden these ACLs for you.
+
+- Executing commands serialize changes through an exclusive file handle on `.sqlthinclone.lock` in the root and, when needed, the shared library. Writers acquire the local lock first. The empty file can remain after a run. Do not delete it. A busy writer can time out after 30 seconds of retries. Long restores and publishes can delay other operations, including the watcher.
+- Catalog writes use a unique temporary file and replace the existing catalog with a backup of the previous version in `catalog.json.bak`. A malformed catalog or unknown schema stops the operation. Reconcile a backup with actual disks and markers before restoring it. It can predate a new dependency.
+- Clone creation reserves the local name and records a library marker if required before creating the child disk. The local state changes from `Reserved` to `Ready` after attachment and file checks. A shared marker records the reservation, while the local catalog holds the current state.
+- Removal checks the expected host, paths, mounted disk and SQL database files before detaching an existing database. New clones also record the expected file names. Older clones use the expected database folder. Avoid simultaneous manual SQL or disk changes. The locks coordinate cooperating module commands only.
 
 ## How it works
 
@@ -37,7 +48,7 @@ Every command that changes something is a **dry run unless you add `-Execute`**.
 
 Other guards:
 - An image cannot be deleted while any clone depends on it.
-- Only files listed in the catalog, and inside the tool's own `images` or `clones` folders, are ever deleted.
+- Local VHDX removal requires a catalog entry and the expected image or clone path.
 - The image file is marked read-only once built.
 - Names are checked (a letter, then letters, digits or underscores), and all T-SQL is quoted and escaped.
 
@@ -65,7 +76,7 @@ New-SqlThinClone -Name dev_alice -ImageName AW -SqlInstance . -Execute
 New-SqlThinClone -Name dev_bob   -ImageName AW -SqlInstance . -Execute
 
 # 4. See what exists and how much disk each clone uses.
-Get-SqlThinClone | Format-Table Kind, Name, Image, SizeMB, Clones
+Get-SqlThinClone | Format-Table Kind, Name, Image, State, SizeMB, Clones
 
 # 5. Clean up.
 Remove-SqlThinClone -Name dev_alice -Execute
@@ -140,7 +151,7 @@ The library holds, for each image:
   AW.clones\       one marker per clone, e.g. SQL2.dev_carol.json
 ```
 
-The markers let any host see every dependant, so `Remove-SqlThinCloneImage -Library` refuses while a clone exists anywhere, with no central database. `Remove-SqlThinClone` deletes its marker; if the share is unreachable at that moment it warns, and the marker must be deleted by hand.
+The markers let any host see every dependant, so `Remove-SqlThinCloneImage -Library` refuses while a clone exists anywhere, with no central database. `Remove-SqlThinClone` deletes its marker; if the share is unreachable, restore connectivity and retry removal. Keep the marker until the child disk is gone.
 
 Things to know:
 - **Permissions.** The lab used a share with Full access for Domain Admins (who ran the tool) and Read for Domain Computers. Narrower setups are untested.
@@ -219,6 +230,18 @@ Run this on a Windows SQL Server VM before trusting the tool with anything real.
 
 ## Lab results
 
+### v0.5 reliability preview, 21 December 2026
+
+On SQL1 (SQL Server build 17.0.1165.4), the live test restored a CloneTest backup to a new image, attached two writable VHDX clones and confirmed both reached `Ready`. The parent removal preview refused deletion. A probe table created in one clone was absent from the other. Both clones passed `DBCC CHECKDB`. Removal left the test catalog empty.
+
+A separate test published a fresh image into a library folder on SQL1. With a real VHDX attached, the test forced the orphaned-user check to throw. The clone remained `Reserved`, its marker blocked parent removal, and `Repair-SqlThinClone` promoted it to `Ready`. The recovered database passed `DBCC CHECKDB`. Removing it cleared both the marker and the local clone entry. This run accessed the library through a local path.
+
+On SQL2, Windows PowerShell passed all 126 self-tests and 26 reliability checks. Those suites simulate SQL and disk operations. In a separate live test, SQL2 (SQL Server build 17.0.1000.7) attached two writable clones of the same image on SQL1 over SMB. The parent deletion guard, isolation probe and DBCC CHECKDB passed. Removing both clones left the local test catalog empty and no shared markers. The local Windows administrator initially lacked access to the SQL1 share. The successful run used an elevated domain account with share access and SQL sysadmin rights.
+
+After SQL2 removed the clones, SQL1 verified that the published parent image had the same SHA-256 digest as before testing (`1CF9B481415D635748D7F8AED0CCED6F238EBF12E7168CAE058CA693C3AA310A`). SQL1 then removed the disposable library image, its manifest and empty marker folder, and the local test image and catalog entry. Test logs and working directories were retained.
+
+### Earlier releases
+
 December 2026, on a VirtualBox VM: SQL Server 2025 CU11 on Windows Server 2022, 10 vCPU and 10 GB RAM, data on a dynamically allocated virtual disk. The engine runs as a gMSA.
 
 | | AdventureWorks2022 | StackOverflow2013 |
@@ -259,14 +282,26 @@ Every check in the list above passed for both databases. Both clones of a databa
 
 ## Recovering from a failed run
 
-Commands stop at the first failed step and say which one. The steps before it are not undone automatically. To tidy up by hand:
+A plan stops on a PowerShell error and reports the failed step. Completed external changes can survive a failure. Start by checking the local catalog on the affected host.
 
-1. `Get-DiskImage -ImagePath <the .vhdx>`; if it shows `Attached`, run `Dismount-DiskImage -ImagePath <the .vhdx>`.
-2. If a database was attached, detach it in SSMS or with `sp_detach_db`.
-3. Delete the `.vhdx` file and the empty folder under `mounts`.
-4. Run `Get-SqlThinClone`; an entry is only added to the catalog by the last step, so a failed run leaves none.
+```powershell
+Get-SqlThinClone -Root S:\SqlThinClone | Format-Table Kind, Name, State, Path
+```
 
-If the server stops after an image is built (it is in the catalog and its file is read-only), the image is complete and can be used as it is.
+| Local clone state | What to do |
+|---|---|
+| Reserved | If the database is already attached and online, preview `Repair-SqlThinClone`. It checks the recorded parent, shared marker if applicable, disk mount and SQL file paths before marking the clone ready. It does not re-run the orphaned-user check. |
+| Ready | Use `Mount-SqlThinClone` for normal remount and startup recovery. If a removal guard fails, inspect the actual SQL files and mount before proceeding. |
+| Removing | Resolve the reported error, then retry `Remove-SqlThinClone`. It tolerates an already detached database or an already deleted disk. |
+
+```powershell
+Repair-SqlThinClone -Root S:\SqlThinClone -Name dev_alice
+Repair-SqlThinClone -Root S:\SqlThinClone -Name dev_alice -Execute
+```
+
+To discard a partial clone, preview `Remove-SqlThinClone` and add `-Execute` only if its changes can be lost. Both incomplete states keep the parent protected and are skipped by automatic remount and suspension. If the mount cannot be verified or the name now belongs to a different database, stop and resolve the mismatch manually.
+
+For a failed **image build**, verify ownership of any staging or image database and detach it before dismounting its disk. Inspect the staging folder, backup and VHDX before clearing incomplete artifacts. A failed publish can leave a library VHDX without a manifest. Verify there are no dependants before manual cleanup. Automatic rollback of image builds and publishes is outside this release.
 
 ## Not yet built
 
@@ -278,12 +313,27 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 - **Self-service:** owners, expiry dates, quotas, a web UI or API.
 - **TDE-encrypted databases** (certificates must exist on each instance), FILESTREAM and full-text.
 - **Linux and containers,** where LVM or ZFS snapshots would replace VHDX.
-- **Locking,** so two people running commands at once can't corrupt the catalog.
 
 ## Tests
 
 ```powershell
 pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
+pwsh -NoProfile -File .\tests\Invoke-ReliabilityTest.ps1
 ```
 
 The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, and the guarantee that a dry run changes nothing.
+
+The reliability suite runs two PowerShell processes against a temporary catalog. It uses test doubles for SQL Server and disk commands, including a failed post-attach check and a failed disk deletion. GitHub Actions runs both suites on Linux and Windows PowerShell 7 and Windows PowerShell 5.1.
+
+### Live Windows lab
+
+Use an elevated shell on an isolated SQL host. The following examples require a local full backup readable by SQL Server on the first host and an existing published test image on the second. Replace the paths with your lab values. Omit `-Execute` to preview the generated names.
+
+```powershell
+# SQL1
+.\tests\Invoke-LabTest.ps1 -BackupPath D:\Backups\AdventureWorks2022.bak -BaseFolder S:\TC05Tests -Execute
+# SQL2
+.\tests\Invoke-LabTest.ps1 -Library \\SQL1\SqlImages -ImageName AW -BaseFolder S:\TC05Tests -Execute
+```
+
+Each invocation uses a unique root and creates two clones. It checks the parent deletion guard in dry-run mode, writes a probe table in just one clone, checks isolation and runs `DBCC CHECKDB` on both clones. A successful run removes the test clones and any locally built image, retaining the test directory and catalog for inspection. A failure leaves artifacts for diagnosis. The script never deletes the supplied shared image.
