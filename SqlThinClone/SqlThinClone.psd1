@@ -7,7 +7,7 @@
     Description          = 'Thin, writable SQL Server database clones from a read-only image, using VHDX differencing disks. Dry-run by default.'
     PowerShellVersion    = '5.1'
     CompatiblePSEditions = @('Desktop', 'Core')
-    FunctionsToExport    = @('New-SqlThinCloneImage', 'New-SqlThinClone', 'Get-SqlThinClone', 'Remove-SqlThinClone', 'Remove-SqlThinCloneImage', 'Publish-SqlThinCloneImage', 'New-SqlThinCloneMaskScript', 'Mount-SqlThinClone', 'Register-SqlThinCloneStartupTask')
+    FunctionsToExport    = @('New-SqlThinCloneImage', 'New-SqlThinClone', 'Get-SqlThinClone', 'Remove-SqlThinClone', 'Remove-SqlThinCloneImage', 'Publish-SqlThinCloneImage', 'New-SqlThinCloneMaskScript', 'Mount-SqlThinClone', 'Register-SqlThinCloneStartupTask', 'Suspend-SqlThinClone', 'Watch-SqlThinCloneLibrary')
     CmdletsToExport      = @()
     VariablesToExport    = @()
     AliasesToExport      = @()
