@@ -4,7 +4,7 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
-> **Status: v0.3, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (88 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, clones on a second server from a shared image, and masked images; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
+> **Status: v0.4, proof of concept.** The logic that needs no SQL Server or Windows disks is covered by self-tests (126 passing). The disk and attach steps have passed a full run in a Windows lab (SQL Server 2025 on Windows Server 2022) with AdventureWorks and a 50 GB StackOverflow database, clones on a second server from a shared image, masked images, and clones surviving restarts and power cuts; see [Lab results](#lab-results). Not affiliated with Redgate; SQL Clone is their product, and this is a from-scratch build of the same core technique.
 
 ## How it works
 
@@ -144,9 +144,62 @@ The markers let any host see every dependant, so `Remove-SqlThinCloneImage -Libr
 
 Things to know:
 - **Permissions.** The lab used a share with Full access for Domain Admins (who ran the tool) and Read for Domain Computers. Narrower setups are untested.
-- **The share must stay up.** Every clone on every host reads from it; if it goes away, those clones stop working.
+- **The share must stay up.** Every clone on every host reads from it. If it goes away for more than a moment, Windows drops those clones' disks. See [When the library share goes away](#when-the-library-share-goes-away) for what SqlThinClone does about that, and put the library on reliable storage on the same LAN as the clone hosts (Redgate gives the same advice for SQL Clone). Clones of a local image are unaffected.
 - **Speed.** Reads of unchanged data cross the network, so the share's disk and link matter. Writes stay local.
 - **Versions.** Each host's SQL Server must be the same version as the one that built the image, or newer.
+
+## Surviving a restart
+
+Windows doesn't reattach mounted VHDX files after a restart, so without help every clone comes back `RECOVERY_PENDING`. `Mount-SqlThinClone` puts them back: for each clone in the catalog that belongs to this host it reattaches the disk, restores the mount folder and brings the database online, and it leaves clones that are already fine alone. Like everything else, it is a dry run until you add `-Execute`.
+
+`Register-SqlThinCloneStartupTask` runs it automatically, as a group managed service account (gMSA):
+
+```powershell
+# Once, on a domain controller: an account whose password Windows manages, usable by the SQL hosts
+New-ADServiceAccount -Name gmsa_thinclone -DNSHostName "gmsa_thinclone.$((Get-ADDomain).DNSRoot)" `
+    -PrincipalsAllowedToRetrieveManagedPassword 'SQL1$', 'SQL2$'
+
+# On each SQL Server host, with the module installed somewhere permanent
+Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_thinclone$' -SqlInstance . -Root S:\SqlThinClone -Execute
+```
+
+That adds the account to the local Administrators group (needed to attach disks), gives it a SQL login with `ALTER ANY DATABASE`, `CREATE ANY DATABASE` and `VIEW SERVER STATE`, and registers two tasks: `SqlThinClone remount`, which runs `Mount-SqlThinClone` 1 minute after start-up and every 5 minutes, and `SqlThinClone watch`, which watches library shares (see below). It waits up to 10 minutes for SQL Server and for a library share. The 5-minute runs catch a start-up run whose gMSA logon failed because the domain controller wasn't reachable yet (Windows doesn't retry a failed logon), and clones of a library image whose disk dropped while the share was down. They find healthy clones and change nothing.
+
+What a run does to each clone depends on its database:
+
+| Database | Run |
+|---|---|
+| `RECOVERY_PENDING` or `SUSPECT` | reattach the disk if needed, then take the database offline and online |
+| missing | reattach the disk and attach the database |
+| `ONLINE`, disk in place | nothing |
+| `ONLINE`, disk gone | reattach the disk, then take the database offline and online |
+| `OFFLINE`, `RESTORING`, `RECOVERING`, `EMERGENCY` | reattach the disk if needed and leave the database alone: someone (or SQL Server) is doing something with it |
+| suspended by SqlThinClone (below) | nothing while its image is unreachable; once it answers, reattach the disk and bring the database online |
+
+Runs that change nothing keep no log; others log to `<Root>\logs\remount-*.log`, and logs older than 30 days are deleted. For clones of a library image the account also needs read access to the share; in the lab, Read for Domain Computers covered it.
+
+After a power cut, Windows' own `Mount-DiskImage` refuses a clone disk with "Access is denied" until the disk's internal log has been replayed. When that happens the module attaches and detaches the disk once with `diskpart`, which replays the log, and then mounts it as usual.
+
+## When the library share goes away
+
+A clone of a library image reads its unchanged data from the share. When the share goes away, Windows drops the clone's disk after a short while, and SQL Server is not told: the database still says `ONLINE`, but every read of data that isn't in memory fails with error 823 ("device not ready"). Two things can then happen:
+
+- Usually, once the disk is reattached, SQL Server can take the database offline and online again, and it is back.
+- Sometimes SQL Server keeps the dropped disk's files open. It can then no longer take the database offline, put it in `EMERGENCY` mode or read it, because each of those first reads through the dead files, and only restarting the SQL Server service lets go. In the lab this happened once in five outages without the watcher. Redgate SQL Clone has the same problem and the same fix: their support article for error 21 says to restart SQL Server on the clone host.
+
+SqlThinClone works in three layers.
+
+**1. Planned work on the share's server: suspend first.** On each host with clones of the library:
+
+```powershell
+Suspend-SqlThinClone -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+```
+
+That takes each clone's database offline cleanly, detaches its disk and records (in `<Root>\suspended`) that SqlThinClone did it. Restart the file server; within 5 minutes of the share answering again, the remount task reattaches the disks and brings the databases online. Nothing can get stuck, because SQL Server has no files open on the share.
+
+**2. Unplanned outages: the watcher.** The `SqlThinClone watch` task checks every 5 seconds that each library's file server answers on its SMB port. After two misses in a row it takes that library's clones offline and marks them suspended, before SQL Server reads through a dropped disk; the remount task brings them back once the share answers. This is a race it can lose (a read can still get there first), which is why there is a third layer. Only events are logged, to `<Root>\logs\watch-*.log`.
+
+**3. The safety net.** If, after a clone's disk is back in place, SQL Server refuses to take an `ONLINE` database offline and online, the run records it in `<Root>\restart-needed\<clone>.txt` and fails, saying SQL Server needs restarting, on every run until SQL Server has restarted; the record then clears itself. Register the task with `-RestartSqlServer` to have it restart the service (and SQL Agent) itself. That disconnects every database on the instance, so use it only on a server that is there for clones.
 
 ## Lab test
 
@@ -161,7 +214,8 @@ Run this on a Windows SQL Server VM before trusting the tool with anything real.
 - [x] The image hash is unchanged after writing to the clones
 - [x] `Remove-SqlThinCloneImage` refuses while the clones exist
 - [x] Remove both clones, then the image; nothing is left mounted (`Get-Disk`) and no folders are left under `mounts`
-- [ ] Restart the server with a clone attached, then check the disk remounts. (It won't yet; see "Not yet built" below.)
+- [x] Restart the server with a clone attached, then check the disk remounts and the database comes back online
+- [x] Cut the power mid-write; every acknowledged write is still there afterwards
 
 ## Lab results
 
@@ -184,6 +238,23 @@ A clone of the 50 GB database holds 106.5 million rows, and `DBCC CHECKDB` on it
 
 **Masking** (run later on a rebuilt lab: SQL Server 2025 with the December 2026 security update, build 17.0.1165.4, not CU11)**:** a test database of 20,000 fake people (names, emails, phones, NI numbers, addresses, card numbers, plus NI numbers, emails and names hidden in columns called `Ref2`, `Col7` and `Notes`). dbatools' scan found all 13 personal-data columns, including the hidden ones, plus one false alarm (`Product.ProductId`). Its generated config proposed masking every column, keys included. With a reviewed config, dbatools masked about 14,000 rows in 25 minutes before the run was stopped; the generated T-SQL script masked all 50,000 rows, rebuilt the tables and emptied the log in 6.3 s. Afterwards: no masked value equal to its original except one phone number that was already in the 07700 900xxx range; all NI numbers, phone numbers and card numbers (Luhn) valid in shape; no orphaned rows; emails shared between tables still matched (10,002 before and after); `DBCC CHECKDB` clean. A byte search for 25 sample originals found all 25 in the unmasked image file and none in the masked image file. A script listing a primary-key column was refused before changing anything.
 
+**Restarts** (v0.4, same rebuilt lab): two clones on sql1 and a clone of the library image on sql2, each with a probe row, and the start-up task registered on both as a gMSA. Each case was checked with the remount log, the database state, the probe rows and `DBCC CHECKDB`.
+
+| Case | Result |
+|---|---|
+| Restart sql1 | Both clones `RECOVERY_PENDING` to `ONLINE` 1 minute after start-up (the task waited for SQL Server); probe rows intact; CHECKDB clean |
+| Restart sql2 | Library clone remounted the same way |
+| sql1 (the library) restarting under sql2's clone, no watcher, five times | Windows dropped the clone's disk each time. Four times the remount task reattached it and cycled the database with nothing else restarted. Once SQL Server kept the dead files open and reads failed with "device not ready" until the SQL Server service was restarted; CHECKDB clean afterwards. The failed reads were not recorded in `msdb.dbo.suspect_pages`, so that can't serve as a health check |
+| Restart-needed handling | flagged clone failed every run with the message; with `-RestartSqlServer` the run restarted SQL Server and the clone came back; a flag older than SQL Server's last start cleared itself |
+| `Suspend-SqlThinClone`, then restarting sql1 | database offline and disk detached; a remount run during the outage left it alone (2.9 s, no hang on the dead share); the 5-minute run resumed it once the share was back; CHECKDB clean |
+| Watcher, sql1 restarted twice while sql2 read the clone | share missed about 18 s after the restart began; clone offline 12–14 s later; no read failed; resumed by the 5-minute run; CHECKDB clean |
+| Watcher, sql1 powered off while sql2 read the clone | share missed after 11 s; taking the clone offline took 56 s, waiting for reads stuck on the dead share; no read failed; resumed after sql1 came back |
+| A clone taken `OFFLINE` on purpose, through two restarts | disk remounted, database left `OFFLINE` |
+| The 5-minute timer | fired every 5 minutes, across restarts; only runs that changed something kept a log |
+| Power cut on sql1 while inserting into a clone | 4,760 inserts acknowledged before the cut, all 4,760 present afterwards; CHECKDB clean |
+
+The first runs found bugs that are now fixed: the task started 10 seconds after boot, before the gMSA could log on, so it never ran; after the power cut `Mount-DiskImage` said "Access is denied" until diskpart replayed the disk's log; and a start-up trigger's repeats only begin after the next restart, so the 5-minute runs are a timer of their own.
+
 Every check in the list above passed for both databases. Both clones of a database were attached at once (Windows gave the second disk a new signature), a table created in one clone did not appear in the other, and the image's hash was the same before and after. Hashing the 51 GB image with `Get-FileHash` took about two hours on this VM, so it is a lab check, not something to run routinely.
 
 ## Recovering from a failed run
@@ -201,7 +272,7 @@ If the server stops after an image is built (it is in the catalog and its file i
 
 These are what a product such as Redgate SQL Clone adds on top of the core technique:
 
-- **Remount after a reboot.** Mounted disks don't survive a restart. A scheduled task that remounts clones at start-up is the next feature.
+- **A library share that doesn't drop clones.** A share that goes away takes every remote clone's disk with it (see [When the library share goes away](#when-the-library-share-goes-away)). A continuously available (clustered) share might avoid that; it is untested.
 - **Library performance and permissions** at scale: many hosts, large images, and narrower share rights than the lab used.
 - **Masking beyond the supported rules**, and a check that re-scans a masked image to prove no personal data is left.
 - **Self-service:** owners, expiry dates, quotas, a web UI or API.
@@ -215,4 +286,4 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 ```
 
-The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, and the guarantee that a dry run changes nothing.
+The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, and the guarantee that a dry run changes nothing.

@@ -264,6 +264,77 @@ $results = & $module {
     }
     finally { Remove-Item -LiteralPath $mdir -Recurse -Force -ErrorAction SilentlyContinue }
 
+    Write-Host 'Remount after a restart'
+    $cat = [pscustomobject]@{ Images = @(); Clones = @(
+            [pscustomobject]@{ Name = 'a'; HostName = 'SQL1' }
+            [pscustomobject]@{ Name = 'b'; HostName = 'SQL2' }
+            [pscustomobject]@{ Name = 'old' }
+        ) }
+    Check "remount picks this host's clones and older records with no host" { (@(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1').Name -join ',') -eq 'a,old' }
+    Check 'remount can pick one clone by name' { (@(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1' -Name 'old').Name -join ',') -eq 'old' }
+    Check "remount ignores another host's clone even by name" { @(Get-TcRemountTargets -Catalog $cat -HostName 'SQL1' -Name 'b').Count -eq 0 }
+    Check 'bringing a database online takes it offline first, with quoting' { (Get-TcOnlineSql 'dev]x') -eq 'ALTER DATABASE [dev]]x] SET OFFLINE WITH ROLLBACK IMMEDIATE; ALTER DATABASE [dev]]x] SET ONLINE;' }
+    $startup = Get-TcStartupScript -ModulePath "C:\Program Files\Mod's\SqlThinClone.psd1" -Root "S:\Thin'Clone" -WaitSeconds 300
+    Check 'the start-up script is valid PowerShell' { $e = $null; [void][Management.Automation.Language.Parser]::ParseInput($startup, [ref]$null, [ref]$e); -not $e }
+    Check 'the start-up script quotes paths with apostrophes' { $startup -match [regex]::Escape("Import-Module 'C:\Program Files\Mod''s\SqlThinClone.psd1'") -and $startup -match [regex]::Escape("-Root 'S:\Thin''Clone' -WaitSeconds 300 -Execute") }
+    Check 'the start-up script logs to the root and exits 1 on failure' { $startup -match 'Start-Transcript' -and $startup -match [regex]::Escape("logs\remount-") -and $startup -match 'exit 1' }
+    Check 'the start-up script keeps no log for a run that changed nothing, and prunes old logs' { $startup -match [regex]::Escape("-notin 'Already fine'") -and $startup -match 'Remove-Item -LiteralPath \$log' -and $startup -match 'AddDays\(-30\)' }
+    function Act($s, $m) { $a = Get-TcRemountAction -State $s -Attached $m -Mounted $m; "$($a.Mount)/$($a.Database)" }
+    Check 'remount after a restart: reattach and bring a RECOVERY_PENDING database online' { (Act 'RECOVERY_PENDING' $false) -eq 'True/Online' }
+    Check 'remount: a SUSPECT database is brought online too' { (Act 'SUSPECT' $true) -eq 'False/Online' }
+    Check 'remount: a missing database is attached' { (Act 'MISSING' $false) -eq 'True/Attach' }
+    Check 'remount: a healthy clone is left alone' { (Act 'ONLINE' $true) -eq 'False/None' }
+    Check 'remount: an ONLINE database whose disk vanished is remounted and cycled' { (Act 'ONLINE' $false) -eq 'True/Online' }
+    Check 'remount: a database someone took OFFLINE stays offline, its disk still remounted' { (Act 'OFFLINE' $false) -eq 'True/Leave' -and (Act 'OFFLINE' $true) -eq 'False/Leave' }
+    Check 'remount: RESTORING, RECOVERING and EMERGENCY are left to SQL Server or the DBA' { (@('RESTORING', 'RECOVERING', 'EMERGENCY' | ForEach-Object { Act $_ $true }) -join ',') -eq 'False/Leave,False/Leave,False/Leave' }
+    Check 'a dropped disk under an ONLINE database is recognised from SQL Server''s error' { (Test-TcStaleHandleError 'The operating system returned error 21(The device is not ready.) to SQL Server during a read') -and (Test-TcStaleHandleError 'returned error 433(A device which does not exist was specified.)') -and -not (Test-TcStaleHandleError 'Login failed for user') -and -not (Test-TcStaleHandleError 'error 2100 in routine') }
+    Check 'a clone stays flagged until SQL Server has restarted after it was flagged' { -not (Test-TcRestartedSince -MarkedAt '2026-12-21 10:30' -SqlStartedAt '2026-12-21 08:00') -and (Test-TcRestartedSince -MarkedAt '2026-12-21 10:30' -SqlStartedAt '2026-12-21 10:41') }
+    Check 'the service behind an instance name' { (@('.', '(local)', 'SQL2', 'tcp:SQL2,1433', 'SQL2\MSSQLSERVER', '.\DEV', 'SQL2\DEV' | ForEach-Object { Get-TcSqlServiceName $_ }) -join ',') -eq 'MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQLSERVER,MSSQL$DEV,MSSQL$DEV' }
+    Check 'the start-up script passes -RestartSqlServer only when asked' { $startup -notmatch 'RestartSqlServer' -and ((Get-TcStartupScript -ModulePath 'C:\m.psd1' -Root 'S:\r' -RestartSqlServer) -match [regex]::Escape("-WaitSeconds 600 -RestartSqlServer -Execute")) }
+    function ActS($s, $m, $r) { $a = Get-TcRemountAction -State $s -Attached $m -Mounted $m -Suspended $true -ImageReachable $r; "$($a.Mount)/$($a.Database)" }
+    Check 'a clone SqlThinClone suspended is left alone while its image is unreachable' { (ActS 'OFFLINE' $false $false) -eq 'False/Leave' }
+    Check 'a suspended clone is remounted and brought online once its image is back' { (ActS 'OFFLINE' $false $true) -eq 'True/Online' -and (ActS 'OFFLINE' $true $true) -eq 'False/Online' -and (ActS 'MISSING' $false $true) -eq 'True/Attach' }
+    Check 'after the disk is back, a failed offline/online of an ONLINE database means SQL Server needs restarting, whatever the error' { (Test-TcNeedsSqlRestart -Message 'Lock request time out period exceeded' -Before 'ONLINE' -DiskInPlace $true) -and -not (Test-TcNeedsSqlRestart -Message 'Lock request time out' -Before 'RECOVERY_PENDING' -DiskInPlace $true) -and -not (Test-TcNeedsSqlRestart -Message 'Access is denied' -Before 'ONLINE' -DiskInPlace $false) -and (Test-TcNeedsSqlRestart -Message 'returned error 21(The device is not ready.)' -Before 'ONLINE' -DiskInPlace $false) }
+    Check 'the file server is taken from a UNC path' { (Get-TcShareHost '\\SQL1\SqlImages\AW.vhdx') -eq 'SQL1' -and -not (Get-TcShareHost 'S:\SqlThinClone\images\AW.vhdx') }
+    $probe = Join-Path ([IO.Path]::GetTempPath()) ("tc-probe-" + [guid]::NewGuid().ToString('N') + '.vhdx'); Set-Content -LiteralPath $probe -Value 'x'
+    Check 'a local image file that exists is reachable, one that does not is not' { (Test-TcShareReachable $probe) -and -not (Test-TcShareReachable "$probe.missing") }
+    Remove-Item -LiteralPath $probe
+    Check 'a file server that does not answer is reported quickly' { $t = [Diagnostics.Stopwatch]::StartNew(); $r = Test-TcShareReachable '\\192.0.2.1\SqlImages\AW.vhdx' -TimeoutMs 1000; -not $r -and $t.Elapsed.TotalSeconds -lt 5 }
+    Check 'state files live under the root, one per clone' { (Get-TcStateFile 'root' 'suspended' 'dev_a') -eq (Join-Path (Join-Path 'root' 'suspended') 'dev_a.txt') -and (Get-TcStateFile 'root' 'restart-needed' 'dev_a') -eq (Join-Path (Join-Path 'root' 'restart-needed') 'dev_a.txt') }
+    $libCat = [pscustomobject]@{ Images = @(); Clones = @(
+            [pscustomobject]@{ Name = 'l1'; HostName = 'SQL1'; Library = '\\F\Lib'; ParentPath = '\\F\Lib\AW.vhdx' }
+            [pscustomobject]@{ Name = 'l2'; HostName = 'SQL1'; Library = '\\G\Other\'; ParentPath = '\\G\Other\AW.vhdx' }
+            [pscustomobject]@{ Name = 'loc'; HostName = 'SQL1'; ParentPath = 'S:\r\images\AW.vhdx' }
+            [pscustomobject]@{ Name = 'far'; HostName = 'SQL2'; Library = '\\F\Lib'; ParentPath = '\\F\Lib\AW.vhdx' }
+        ) }
+    Check "suspend and the watcher pick only this host's clones of library images" { (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1').Name -join ',') -eq 'l1,l2' }
+    Check 'they can be narrowed to one library, with or without a trailing slash' { (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1' -Library '\\G\Other').Name -join ',') -eq 'l2' -and (@(Get-TcLibraryCloneTargets -Catalog $libCat -HostName 'SQL1' -Library '\\F\Lib\').Name -join ',') -eq 'l1' }
+    $wRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-w-" + [guid]::NewGuid().ToString('N'))
+    Check 'suspend with no library clones does nothing and says so' { $o = Suspend-SqlThinClone -Root $wRoot 6>&1 | Out-String; $o -match 'nothing to suspend' -and -not (Test-Path -LiteralPath $wRoot) }
+    Check 'the watcher with nothing to watch does a round and stops' { $o = Watch-SqlThinCloneLibrary -Root $wRoot -MaxChecks 1 6>&1 | Out-String; -not $o.Trim() -and -not (Test-Path -LiteralPath $wRoot) }
+    New-Item -ItemType Directory -Path $wRoot | Out-Null
+    $hn = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
+    [pscustomobject]@{ Images = @(); Clones = @([pscustomobject]@{ Name = 'w1'; HostName = $hn; Library = '\\192.0.2.1\Lib'; ParentPath = '\\192.0.2.1\Lib\AW.vhdx'; SqlInstance = '.'; Database = 'w1' }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $wRoot 'catalog.json')
+    Check 'the watcher acts once a share has missed enough checks in a row, not before' {
+        $one = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 1 6>&1 | Out-String
+        $two = Watch-SqlThinCloneLibrary -Root $wRoot -Misses 2 -MaxChecks 2 -IntervalSeconds 0 6>&1 | Out-String
+        $one -notmatch 'taking its clones offline' -and $two -match 'not answered 2 checks in a row' -and -not (Test-Path -LiteralPath (Join-Path $wRoot 'suspended'))
+    }
+    Remove-Item -LiteralPath $wRoot -Recurse -Force
+    $watch = Get-TcWatchScript -ModulePath "C:\Mod's\SqlThinClone.psd1" -Root 'S:\r'
+    Check 'the watcher script is valid PowerShell and runs for real' { $e = $null; [void][Management.Automation.Language.Parser]::ParseInput($watch, [ref]$null, [ref]$e); -not $e -and $watch -match [regex]::Escape("Import-Module 'C:\Mod''s\SqlThinClone.psd1'") -and $watch -match "Watch-SqlThinCloneLibrary -Root 'S:\\r' -Execute" }
+    $replay = @(Get-TcLogReplayLines -Path 'S:\x\c.vhdx')
+    Check 'after a power cut, diskpart replays the disk log by attaching then detaching' { $replay.Count -eq 3 -and $replay[0] -eq 'select vdisk file="S:\x\c.vhdx"' -and $replay[1] -eq 'attach vdisk' -and $replay[2] -eq 'detach vdisk' }
+    Check 'the start-up task refuses an account that is not a gMSA' { try { Register-SqlThinCloneStartupTask -Account 'RAF\claude' -SqlInstance . 6>$null; $false } catch { $_.Exception.Message -match 'gMSA' } }
+    Check 'the start-up task refuses a module in a temporary folder' {
+        $tmpMod = Join-Path ([IO.Path]::GetTempPath()) 'x.psd1'; Set-Content -LiteralPath $tmpMod -Value '@{}'
+        try { Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_x$' -SqlInstance . -ModulePath $tmpMod 6>$null; $false } catch { $_.Exception.Message -match 'temporary' } finally { Remove-Item -LiteralPath $tmpMod }
+    }
+    Check 'a wait that passes returns at once' { Wait-TcCondition -Seconds 30 -What 'x' -Test { $true } }
+    Check 'a wait that never passes gives up' { -not (Wait-TcCondition -Seconds 0 -What 'x' -Test { $false } 6>$null) }
+    $emptyRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-rm-" + [guid]::NewGuid().ToString('N'))
+    Check 'remount with no clones does nothing and says so' { $o = Mount-SqlThinClone -Root $emptyRoot 6>&1 | Out-String; $o -match 'nothing to remount' -and -not (Test-Path -LiteralPath $emptyRoot) }
+
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }
 
