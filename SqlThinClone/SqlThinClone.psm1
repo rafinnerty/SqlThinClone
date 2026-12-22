@@ -565,6 +565,11 @@ function New-SqlThinCloneImage {
         first restored to a staging database outside the image, the script runs there, and the result is backed
         up and restored into the image. A backup copies only pages in use, so the old values that masking leaves
         in freed pages and in the log never reach the image.
+    .PARAMETER CloneOperator
+        Optional trusted DOMAIN\account with an existing Windows login on the builder and clone instance.
+        Make it owner of the restored image database before detach. After detach, grant it permission
+        to modify each database file and its ACL inside the new image. Rebuild existing images
+        to use this option. This does not change share permissions or permissions on the parent VHDX.
     .EXAMPLE
         New-SqlThinCloneImage -Name AW -SqlInstance . -BackupPath D:\Backups\AdventureWorks.bak
         Dry run: prints every step, the T-SQL and the diskpart command. Add -Execute to run them.
@@ -579,7 +584,8 @@ function New-SqlThinCloneImage {
         [string]$Root = $script:DefaultRoot,
         [int]$MaximumSizeGB = 0,
         [string]$PostRestoreScript,
-        [switch]$Execute
+        [switch]$Execute,
+        [ValidatePattern('^[^\\/]+\\[^\\/]+$')][string]$CloneOperator
     )
     $ErrorActionPreference = 'Stop'
     $rootLock = $libraryLock = $null
@@ -596,6 +602,17 @@ function New-SqlThinCloneImage {
         if ($PostRestoreScript -and -not (Test-Path -LiteralPath $PostRestoreScript)) { throw "Post-restore script not found: $PostRestoreScript" }
 
         Assert-TcLocalInstance $SqlInstance
+        if ($CloneOperator) {
+            $sid = ([Security.Principal.NTAccount]::new($CloneOperator)).Translate([Security.Principal.SecurityIdentifier])
+            $operatorSid = $sid.Value
+            $bytes = [byte[]]::new($sid.BinaryLength)
+            $sid.GetBinaryForm($bytes, 0)
+            $hex = [BitConverter]::ToString($bytes).Replace('-', '')
+            $loginSql = "SELECT 1 FROM sys.server_principals WHERE type = 'U' AND sid = 0x$hex AND name = $(ConvertTo-TcSqlString $CloneOperator);"
+            if (-not (Invoke-TcSql -SqlInstance $SqlInstance -Query $loginSql)) {
+                throw "Clone operator $CloneOperator needs a matching Windows login on $SqlInstance."
+            }
+        }
         $imageDb = "__thinclone_image_$Name"
         if (Test-TcDatabaseExists $SqlInstance $imageDb) { throw "Database $imageDb already exists on $SqlInstance." }
         $stageDb = "__thinclone_stage_$Name"
@@ -674,12 +691,33 @@ function New-SqlThinCloneImage {
                 Remove-Item -LiteralPath $stageFolder -Recurse -Force
             }
         }
+        if ($CloneOperator) {
+            # Attach can set master.owner_sid without changing the restored database's dbo SID.
+            $ownerSql = 'ALTER AUTHORIZATION ON DATABASE::{0} TO {1};' -f (ConvertTo-TcQuotedName $imageDb), (ConvertTo-TcQuotedName $CloneOperator)
+            $steps += New-TcStep "Set the restored image database owner to $CloneOperator" $ownerSql {
+                Assert-TcMount ([pscustomobject]@{ VhdPath=$paths.Vhd; MountPath=$paths.Mount })
+                Assert-TcDatabaseFiles ([pscustomobject]@{ Database=$imageDb; SqlInstance=$SqlInstance; MountPath=$paths.Mount; FileNames=@($layout.FileName) })
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $ownerSql -NonQuery
+            }
+        }
         $steps += @(
             New-TcStep 'Detach the image database' $detachSql {
                 Assert-TcMount ([pscustomobject]@{ VhdPath=$paths.Vhd; MountPath=$paths.Mount })
                 Assert-TcDatabaseFiles ([pscustomobject]@{ Database=$imageDb; SqlInstance=$SqlInstance; MountPath=$paths.Mount; FileNames=@($layout.FileName) })
                 Invoke-TcSql -SqlInstance $SqlInstance -Query $detachSql -NonQuery
             }
+        )
+        if ($CloneOperator) {
+            $steps += New-TcStep "Allow $CloneOperator to set access on detached database files" "Grant Modify and WRITE_DAC to $operatorSid inside the image" {
+                Assert-TcMount ([pscustomobject]@{ VhdPath=$paths.Vhd; MountPath=$paths.Mount })
+                foreach ($file in $layout) {
+                    $target = Join-Path $paths.DbFolder $file.FileName
+                    $out = & icacls.exe $target /grant "*${operatorSid}:(M,WDAC)" 2>&1
+                    if ($LASTEXITCODE -ne 0) { throw "Could not grant clone operator access to $target. $out" }
+                }
+            }
+        }
+        $steps += @(
             New-TcStep 'Dismount the image disk' $paths.Vhd {
                 Dismount-TcVhd -VhdPath $paths.Vhd -MountPath $paths.Mount
             }
@@ -1736,6 +1774,8 @@ function Watch-SqlThinCloneLibrary {
                         $watchLock = Enter-TcLock $Root
                         $current = Get-TcRemountTargets (Read-TcCatalog $Root) $hostName $clone.Name
                         if (-not $current -or $current.ParentPath -ne $image -or $current.CreatedUtc -ne $clone.CreatedUtc) { continue }
+                        if ((Get-TcProp $current 'Reservation') -ne (Get-TcProp $clone 'Reservation')) { continue }
+                        if (Test-Path -LiteralPath (Get-TcStateFile $Root 'suspended' $current.Name)) { continue }
                         $clone = $current
                     }
                     $state = Get-TcDatabaseState $clone.SqlInstance $clone.Database
@@ -1749,8 +1789,9 @@ function Watch-SqlThinCloneLibrary {
                     & $log "  $($clone.Name): took $($clone.Database) offline."
                 }
                 catch {
-                    # A busy catalog must not permanently suppress the watcher.
-                    if (-not $watchLock -and $Execute) { $missed[$image] = $Misses - 1 }
+                    # Retry transient failures even after taking the lock (for example SQL still starting).
+                    # A recorded suspension is excluded on the next round and handled by remount.
+                    if ($Execute) { $missed[$image] = $Misses - 1 }
                     & $log "  $($clone.Name): could not take it offline ($($_.Exception.Message)); the start-up task will deal with it once the share is back."
                 }
                 finally { if ($watchLock) { $watchLock.Dispose() } }

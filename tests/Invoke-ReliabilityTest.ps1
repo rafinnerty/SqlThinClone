@@ -42,6 +42,7 @@ try {
         }
         $catalog = Read-TcCatalog $root
         Check 'concurrent writers both persisted' (($catalog.Images.Name | Sort-Object) -join ',' -eq 'JobA,JobB')
+        Reject { New-SqlThinCloneImage -Name Test -SqlInstance . -BackupPath dummy -Root $root -CloneOperator unqualified } 'CloneOperator'
         $file = Join-Path $root 'catalog.json'
         Check 'previous catalog retained' ((Get-Content "$file.bak" -Raw | ConvertFrom-Json).Images.Count -eq 1)
         $held = Enter-TcLock $root
@@ -123,6 +124,17 @@ try {
         New-SqlThinClone Dev AW . -Root $root -Library $lib -Execute 6>$null
         Check 'successful creation marks ready' ((Get-SqlThinClone -Root $root | Where-Object Name -eq Dev).State -eq 'Ready')
         Check 'ready clone is a remount target' (@(Get-TcRemountTargets (Read-TcCatalog $root) $env:COMPUTERNAME).Count -eq 1)
+        # A failed SQL probe after acquiring the root lock used to suppress all subsequent attempts.
+        $test.probes = 0
+        function Test-TcShareReachable { $false }
+        function Get-TcDatabaseState {
+            $test.probes++
+            if ($test.probes -eq 1) { throw 'temporary SQL startup failure' }
+            'ONLINE'
+        }
+        Watch-SqlThinCloneLibrary -Root $root -Misses 2 -MaxChecks 4 -IntervalSeconds 0 -Execute 6>$null
+        $flag = Get-TcStateFile $root 'suspended' 'Dev'
+        Check 'watcher retries after a transient SQL failure' ($test.probes -eq 2 -and (Test-Path $flag))
         Remove-SqlThinClone Dev -Root $root -Execute 6>$null
         Check 'successful removal releases marker' (-not (Test-Path $marker) -and -not $test.attached)
         Set-Content -LiteralPath $marker -Value 'null'
