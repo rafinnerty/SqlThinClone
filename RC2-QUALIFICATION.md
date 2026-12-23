@@ -56,6 +56,12 @@ Run IDs: C27ed6ee9a (lifecycle), Q218796514 (versioning, masking, operator and i
 
 ## Packaged smoke tests
 
-The packaged SQL1 lifecycle test passed. Its masking test detected 5,000 control emails and zero masked markers. Cleanup then failed because a connection held the synthetic source database open. The revised test closes connections to its own uniquely named source before dropping it. The live rerun, removal of the residual SQL1 fixtures and the packaged SQL2 smoke test are pending Windows administrator consent. The independent regression results above are complete.
+The first SQL1 masking run passed the physical scan but a pooled connection prevented removal of the synthetic database. The corrected test closes connections only to its own disposable source. The previous synthetic source and backup were removed before the rerun.
+
+The final packaged rerun completed on 23 December at 22:07. SQL1 detected 5,000 distinct control emails and zero masked markers. Logical validation, CHECKDB and cleanup passed. SQL1 and SQL2 both passed clone creation, parent protection, isolation, CHECKDB and removal. Both RC2 cycle catalogs were empty. Both existing RC1 remount tasks reported Ready.
+
+SQL1 opened six databases and SQL2 opened four. Each made three Kerberos connections to its peer. Domain authentication, DNS, trust, SQL image shares, SYSVOL and NETLOGON passed. The DC passed DCDiag and basic DNS tests.
+
+This report supersedes the pending status in the initial local RC2 archive. The module and test scripts are unchanged from the v0.5.0-rc.2 tag.
 
 The large StackOverflow2013 performance profile was measured on RC1 and was not repeated for RC2. These results cover local Windows cloning and a disposable synthetic mask, without a production deployment or an external release.
