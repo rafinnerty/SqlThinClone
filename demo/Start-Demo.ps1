@@ -1,7 +1,11 @@
 # Guided SqlThinClone demo. Run in an elevated PowerShell on the SQL Server host:
-#   powershell -ExecutionPolicy Bypass -File \\VBoxSvr\SqlThinClone\demo\Start-Demo.ps1
+#   powershell -ExecutionPolicy Bypass -File .\demo\Start-Demo.ps1
 # Uses an existing image (default SO2013). Creates two clones, shows they are separate, then removes them.
-param([string]$ImageName = 'SO2013', [string]$Root = 'S:\SqlThinClone', [string]$SqlInstance = '.')
+param(
+    [string]$ImageName = 'SO2013',
+    [string]$Root = 'C:\SqlThinClone',
+    [string]$SqlInstance = '.'
+)
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\SqlThinClone\SqlThinClone.psd1') -Force
 

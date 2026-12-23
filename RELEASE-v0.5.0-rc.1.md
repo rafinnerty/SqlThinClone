@@ -11,7 +11,7 @@ Release candidate for evaluation on disposable SQL Server databases.
 
 ## Upgrade
 
-Stop all writers, including scheduled tasks. Save your catalogs and library metadata. Install the same module on every writer, verify the module paths in scheduled tasks and restart the watchers. For a v0.4 upgrade, read [the upgrade instructions](README.md#upgrading-to-v05) before enabling writes.
+Stop all writers, including scheduled tasks. Save your catalogs and library metadata. Install the same module on every writer, verify the module paths in scheduled tasks and restart the watchers. For a v0.4 upgrade, read [the upgrade instructions](ADOPTION.md#upgrading-to-v05) before enabling writes.
 
 For a separate provisioning identity, follow [restricted provisioning](README.md#restricted-provisioning) and build a new image. The option changes ownership of the restored copy and grants access to its data. It requires a trusted operator and an existing Windows login. It does not update old images or grant share rights. Keep old parents until all dependent children have been removed.
 
@@ -23,4 +23,4 @@ The watcher can lose a race with storage failure. Plan maintenance with `Suspend
 
 All 126 self-tests and 28 reliability checks passed under both Windows PowerShell 5.1 and Linux PowerShell. A managed account without SQL sysadmin created and removed a cross-host clone. Writes to the shared parent and manifest were denied and the parent hash remained unchanged.
 
-During an SMB interruption the first scheduled recovery logged SQL error 823. The next scheduled retry succeeded without restarting SQL Server, about nine minutes after connectivity returned. All 206 acknowledged transactions survived. The unacknowledged transaction 207 was absent. A fresh write and full integrity check passed. See [lab results](README.md#lab-results) for scope and limitations.
+During an SMB interruption the first scheduled recovery logged SQL error 823. The next scheduled retry succeeded without restarting SQL Server, about nine minutes after connectivity returned. All 206 acknowledged transactions survived. The unacknowledged transaction 207 was absent. A fresh write and full integrity check passed. See [earlier lab history](ADOPTION.md#earlier-lab-history) for scope and limitations.
