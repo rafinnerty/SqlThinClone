@@ -82,6 +82,14 @@ try {
         }
         function Grant-TcAccess {}
         function Mount-TcVhd {}
+        function Get-TcFreeBytes { $test.free }
+        $test.free = 10MB
+        Reject { New-SqlThinClone Dev AW . -Root $root -Library $lib -Execute } 'Insufficient free space'
+        Check 'space rejection precedes reservations and markers' ((Read-TcCatalog $root).Clones.Count -eq 0 -and !(Test-Path $marker))
+        $test.free = 64MB
+        Assert-TcCapacity $root
+        Check 'pre-mount ignores shared parents' (!(Mount-TcEarlyLocal ([pscustomobject]@{ HostName=$env:COMPUTERNAME; Library='\\remote\share' }) $catalog 'S:\local'))
+        Check 'pre-mount ignores records without host ownership' (!(Mount-TcEarlyLocal ([pscustomobject]@{}) $catalog 'S:\local'))
         function Assert-TcMount {}
         function Get-TcOrphanedUsers { if ($test.failAfterAttach) { throw 'after attach' } }
         function Dismount-TcVhd {}

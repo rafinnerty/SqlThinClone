@@ -4,7 +4,7 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
-> **v0.5.0-rc.1** is a release candidate for lab evaluation. The [Windows lab results](#lab-results) include live SQL Server and VHDX tests for v0.5. SQL2 also passed the cross-host clone lifecycle test using an image on SQL1. This is an independent project and is unaffiliated with Redgate.
+> **v0.5.0-rc.2** is for lab evaluation. Read the [RC2 release notes](RELEASE-v0.5.0-rc.2.md) before upgrading. RC1 masked images may retain original values in database metadata. Rebuild from trusted backups before distributing a masked image. This is an independent project unaffiliated with Redgate.
 
 ## Upgrading to v0.5
 
@@ -33,18 +33,18 @@ Use one absolute local root per host and a separate, trusted library directory. 
    mounted to a folder, then CREATE DATABASE ... FOR ATTACH
 ```
 
-1. **Image.** A VHDX virtual disk is created, formatted, and the backup is restored into it. An optional script runs against the restored database (for example to mask personal data). The database is detached, the disk dismounted, and the file marked read-only.
+1. **Image.** For a normal build, restore the backup into a VHDX. With `-PostRestoreScript`, restore to a private staging database and transfer its processed schema and data into fresh files as described below. Detach the database, dismount the disk and mark the image read-only.
 2. **Clone.** A *differencing* VHDX is created with the image as its parent. Windows reads unchanged blocks from the parent and writes changes to the clone's own file.
 3. **Attach.** The SQL Server service account and service SID are granted access to the clone's `.vhdx` file, the disk is mounted to a folder (no drive letter), the same identities are granted access to the database folder, and the database is attached.
 
    The grant on the `.vhdx` file matters: a disk mounted with `Mount-DiskImage` takes its device permissions from the file's ACL. Without it, SQL Server fails with operating system error 5 (access denied) even when it has full control of the folder. The lab run found this.
 4. **Remove.** The database is detached, the disk dismounted and the clone's file deleted. The image and other clones are untouched.
 
-It uses only what ships with Windows: `diskpart` to create the virtual disks, the Storage cmdlets to mount them, and `System.Data.SqlClient` to talk to SQL Server. No Hyper-V role and no extra PowerShell modules.
+Ordinary images use Windows `diskpart`, the Storage cmdlets and `System.Data.SqlClient`. Scripted image builds also require [Microsoft SqlPackage](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-download) on the builder.
 
 ## Safe by default
 
-Every command that changes something is a **dry run unless you add `-Execute`**. A dry run prints each step with the exact T-SQL and `diskpart` command it would run.
+Commands that provision, repair, mount and remove databases default to a dry run. Inspect the plan before adding `-Execute`. For scripted builds, the final database collation and import details depend on the live staging database.
 
 Other guards:
 - An image cannot be deleted while any clone depends on it.
@@ -57,7 +57,7 @@ Other guards:
 - Windows Server 2016 or later, or Windows 10 or later, on the SQL Server host
 - Windows PowerShell 5.1 or PowerShell 7, run as Administrator (mounting disks needs it)
 - SQL Server 2012 or later on the same machine, and a login with `sysadmin` for image creation. See [restricted provisioning](#restricted-provisioning) for a separate clone operator. The tool reads the service account from `sys.dm_server_services`, so a gMSA or virtual account works without extra setup.
-- Free space for the image (the full size of the database's files) plus whatever each clone writes
+- Free space for the original database files plus 64 MiB of image headroom, and space for clone growth. The 64 MiB minimum for starting a child is only a preflight check. Scripted builds need additional space for staging, export, import and temporary files.
 - Databases with data and log files only (no FILESTREAM or full-text catalogs yet), and images up to 2 TB
 
 ## Quick start
@@ -94,7 +94,7 @@ C:\SqlThinClone\
   mounts\dev_alice\db\  where each clone's files appear while attached
 ```
 
-To change data before anyone sees it, pass a script: `-PostRestoreScript .\mask.sql` (`GO` separators are supported). It runs on a staging copy outside the image; the result is backed up and restored into the image, so values the script overwrote can't be recovered from the image file. See [Masking personal data](#masking-personal-data).
+To process a staging copy, supply `-PostRestoreScript .\mask.sql` (`GO` separators are supported). Scripted builds use a logical transfer. See [Masking personal data](#masking-personal-data).
 
 ## Masking personal data
 
@@ -110,7 +110,7 @@ New-DbaDbMaskingConfig -SqlInstance sql1 -Database Sales -Path .\mask
 
 # 3. Turn the reviewed rules into one set-based T-SQL script, read it, then build the image with it.
 New-SqlThinCloneMaskScript -ConfigPath .\mask\SQL1.Sales.DataMaskingConfig.json -OutFile .\mask-sales.sql
-New-SqlThinCloneImage -Name SalesMasked -SqlInstance . -BackupPath D:\Backups\Sales.bak -PostRestoreScript .\mask-sales.sql -Execute
+New-SqlThinCloneImage -Name SalesMasked -SqlInstance . -BackupPath D:\Backups\Sales.bak -PostRestoreScript .\mask-sales.sql -SqlPackagePath "C:\Program Files\RAFSqlPackage\SqlPackage.exe" -Execute
 ```
 
 dbatools finds personal data well but masks one row at a time (about 10 rows a second in the lab), and an interrupted run leaves a half-masked database. The generated script instead:
@@ -123,7 +123,9 @@ dbatools finds personal data well but masks one row at a time (about 10 rows a s
 
 Supported rules: `Name`/`Person` first, last and full name; `Internet/Email`, `Internet/UserName`; `Phone/PhoneNumber`; `Person/DateOfBirth` and `Date/*`; `Address/StreetAddress`, `City`, `ZipCode`; `Finance/CreditCardNumber`; `Lorem/*` (free text becomes a neutral sentence); any rule with a `Format` or a `StaticValue`. Anything else is refused by name rather than guessed.
 
-**Why staging matters:** masking inside the image left 18 of 25 sample originals readable in the image file (in freed pages and the log), where a sysadmin on a dev server could read them with `DBCC PAGE`. Masking a staging copy and building the image from its backup left none.
+**Physical masking in RC2.** A backup of a database after masking can carry original values in optimizer statistics and residual pages. RC2 runs the script outside the image, exports a BACPAC and imports into an empty database with new files. It compares table names and row counts before proceeding. A failed export or import stops the build. It never falls back to a physical restore of processed data.
+
+This applies to every `-PostRestoreScript` build. Use an absolute trusted `-SqlPackagePath` or place `SqlPackage.exe` on PATH. See Microsoft’s [export](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-export) and [import](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-import) documentation. Check BACPAC support, schema, permissions and application behaviour on a disposable copy. Expect differences in physical file layout, database options and history. Restrict access to the staging folder, backups, logs and any incomplete output. Review scripts and schema literals for sensitive values. Validate real data independently. The synthetic scan only checks its known markers.
 
 Free text is only as safe as its rule: dbatools flagged the `Notes` column because it contained emails, but would not have flagged notes holding only names. Review free-text columns by eye.
 
@@ -204,7 +206,7 @@ What a run does to each clone depends on its database:
 
 Runs that change nothing keep no log; others log to `<Root>\logs\remount-*.log`, and logs older than 30 days are deleted. For clones of a library image the account also needs read access to the share; in the lab, Read for Domain Computers covered it.
 
-After a power cut, Windows' own `Mount-DiskImage` refuses a clone disk with "Access is denied" until the disk's internal log has been replayed. When that happens the module attaches and detaches the disk once with `diskpart`, which replays the log, and then mounts it as usual.
+A waiting remount can attach eligible host-owned local disks while the local SQL service is stopped, before SQL Server opens their files. Startup timing varies. When Windows refuses to attach a VHDX after an outage, the fallback uses `diskpart` for log replay and retains the resulting attachment. Inspect disk warnings and validate affected databases even when automatic recovery succeeds.
 
 ## When the library share goes away
 
@@ -364,6 +366,14 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 - **Linux and containers,** where LVM or ZFS snapshots would replace VHDX.
 
 ## Tests
+
+For an elevated, disposable Windows lab the following regression uses a **synthetic** fixture. The base folder must already exist and be writable by the operator and SQL Server. It scans both images for known markers and checks relationships in a clone. Omit `-Execute` for a preview.
+
+```powershell
+.\tests\Invoke-MaskingRegression.ps1 -BaseFolder T:\PrivateFixture -SqlPackagePath "C:\Program Files\RAFSqlPackage\SqlPackage.exe" -Execute
+```
+
+Offline tests:
 
 ```powershell
 pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
