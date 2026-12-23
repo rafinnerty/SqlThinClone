@@ -58,6 +58,12 @@ $results = & $module {
     Check 'leaves room for clones: 3.5 GB database -> 17,408 MB' { (Get-TcImageMaximumMB -Layout $layout) -eq 17408 }
     Check 'never goes below 10,240 MB plus room' { (Get-TcImageMaximumMB -Layout @([pscustomobject]@{ SizeBytes = 1MB })) -eq 10242 }
     Check 'honours -MaximumSizeGB' { (Get-TcImageMaximumMB -Layout $layout -MaximumSizeGB 50) -eq 51200 }
+    Check 'preflight rejects undersized virtual image' { Throws { Assert-TcImageSize $layout 1024 } }
+    Check 'preflight accepts database plus format overhead' { Assert-TcImageSize $layout 4096; $true }
+    $fresh = Get-TcEmptyDatabaseSql 'TestDb' $layout 'C:\new' 'Latin1_General_CI_AS'
+    Check 'logical import targets empty data and log files' { $fresh -match '^CREATE DATABASE' -and $fresh -match 'LOG ON' -and $fresh -notmatch 'RESTORE|ATTACH' }
+    Check 'logical import rejects a malformed collation' { Throws { Get-TcEmptyDatabaseSql 'Db' $layout 'C:\new' 'invalid collation;' } }
+    Check 'format overhead does not fit at nominal file size' { Throws { Assert-TcImageSize $layout 3584 } }
 
     Write-Host 'T-SQL and diskpart text'
     $folder = Join-Path ([IO.Path]::GetTempPath()) 'db'
@@ -324,7 +330,7 @@ $results = & $module {
     $watch = Get-TcWatchScript -ModulePath "C:\Mod's\SqlThinClone.psd1" -Root 'S:\r'
     Check 'the watcher script is valid PowerShell and runs for real' { $e = $null; [void][Management.Automation.Language.Parser]::ParseInput($watch, [ref]$null, [ref]$e); -not $e -and $watch -match [regex]::Escape("Import-Module 'C:\Mod''s\SqlThinClone.psd1'") -and $watch -match "Watch-SqlThinCloneLibrary -Root 'S:\\r' -Execute" }
     $replay = @(Get-TcLogReplayLines -Path 'S:\x\c.vhdx')
-    Check 'after a power cut, diskpart replays the disk log by attaching then detaching' { $replay.Count -eq 3 -and $replay[0] -eq 'select vdisk file="S:\x\c.vhdx"' -and $replay[1] -eq 'attach vdisk' -and $replay[2] -eq 'detach vdisk' }
+    Check 'log replay keeps the attachment without a second detach' { $replay.Count -eq 2 -and $replay[0] -eq 'select vdisk file="S:\x\c.vhdx"' -and $replay[1] -eq 'attach vdisk' }
     Check 'the start-up task refuses an account that is not a gMSA' { try { Register-SqlThinCloneStartupTask -Account 'RAF\claude' -SqlInstance . 6>$null; $false } catch { $_.Exception.Message -match 'gMSA' } }
     Check 'the start-up task refuses a module in a temporary folder' {
         $tmpMod = Join-Path ([IO.Path]::GetTempPath()) 'x.psd1'; Set-Content -LiteralPath $tmpMod -Value '@{}'

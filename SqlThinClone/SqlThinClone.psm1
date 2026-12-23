@@ -157,12 +157,11 @@ function New-TcDiskpartLine {
 
 function Get-TcLogReplayLines {
     # After a power cut a VHDX has an unreplayed log, and Windows' storage cmdlets (Get-DiskImage,
-    # Mount-DiskImage) fail on it with "Access is denied". diskpart's attach replays the log; a detach
-    # straight after leaves the disk ready for Mount-DiskImage again.
+    # Mount-DiskImage) can fail with access denied. Keep diskpart's attachment
+    # instead of tearing it down while the storage stack is discovering it.
     param([Parameter(Mandatory)][string]$Path)
     "select vdisk file=`"$Path`""
     'attach vdisk'
-    'detach vdisk'
 }
 
 function Invoke-TcDiskpart {
@@ -176,19 +175,60 @@ function Invoke-TcDiskpart {
     finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
 }
 
+function Get-TcFreeBytes {
+    param([string]$Path)
+    $directory = [IO.Path]::GetFullPath($Path)
+    while (!(Test-Path -LiteralPath $directory)) {
+        $directory = Split-Path -Parent $directory
+        if (!$directory) { throw "Cannot locate storage for $Path." }
+    }
+    if ($env:OS -eq 'Windows_NT') {
+        $volume = Get-Volume -FilePath $directory -ErrorAction Stop
+        if ($null -eq $volume -or $null -eq $volume.SizeRemaining) { throw "Cannot determine free space for $Path." }
+        return [long]$volume.SizeRemaining
+    }
+    ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory))).AvailableFreeSpace
+}
+
+function Assert-TcCapacity {
+    param([string]$Path, [long]$Required = 64MB)
+    $free = Get-TcFreeBytes $Path
+    if ($free -lt $Required) {
+        throw "Insufficient free space for $Path. Available $free bytes, required $Required bytes. Free space and retry."
+    }
+}
+
+function Assert-TcImageSize {
+    param([object[]]$Layout, [long]$MaximumMB)
+    $size = [long](($Layout | Measure-Object -Property SizeBytes -Sum).Sum)
+    if (($MaximumMB * 1MB) -lt ($size + 64MB)) {
+        throw "Insufficient image capacity. Database files require $size bytes plus 64 MiB for formatting. Increase -MaximumSizeGB or omit it."
+    }
+}
+
 function Mount-TcVhd {
     param([Parameter(Mandatory)][string]$VhdPath, [Parameter(Mandatory)][string]$MountPath, [switch]$Initialize)
     # Already attached (a remount after the mount folder was lost) is fine: only the mount point is redone.
+    $replayed = $false
     $existing = Get-DiskImage -ImagePath $VhdPath -ErrorAction SilentlyContinue
     if (-not ($existing -and $existing.Attached)) {
         try { Mount-DiskImage -ImagePath $VhdPath -StorageType VHDX -NoDriveLetter -Access ReadWrite -ErrorAction Stop | Out-Null }
         catch {
-            Write-Host "      Mount-DiskImage failed ($($_.Exception.Message.Trim())); replaying the disk's log with diskpart and trying again."
+            Write-Host "      Mount-DiskImage failed ($($_.Exception.Message.Trim())); replaying the disk's log with diskpart."
             Invoke-TcDiskpart @(Get-TcLogReplayLines -Path $VhdPath)
-            Mount-DiskImage -ImagePath $VhdPath -StorageType VHDX -NoDriveLetter -Access ReadWrite -ErrorAction Stop | Out-Null
+            $replayed = $true
         }
     }
-    $number = (Get-DiskImage -ImagePath $VhdPath | Get-Disk -ErrorAction Stop).Number
+    $number = $null
+    for ($attempt = 0; $attempt -lt 6; $attempt++) {
+        $device = @(Get-DiskImage -ImagePath $VhdPath -ErrorAction Stop | Get-Disk -ErrorAction Stop)
+        if ($device.Count -eq 1 -and $null -ne $device[0].Number) { $number = $device[0].Number; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($null -eq $number) {
+        $free = Get-TcFreeBytes $VhdPath
+        throw "No unique disk number after mounting $VhdPath. Host volume has $free free bytes. Check free space and storage events before retrying."
+    }
 
     # Every clone of an image starts with the same MBR disk signature. Windows takes a second disk
     # with a duplicate signature offline ("signature collision"); bringing it online makes Windows
@@ -213,6 +253,11 @@ function Mount-TcVhd {
     # The one data partition is the largest on the disk (MBR reports it as type IFS).
     $part = @(Get-Partition -DiskNumber $number | Sort-Object Size -Descending) | Select-Object -First 1
     if (-not $part) { throw "No data partition found on $VhdPath." }
+    if ($replayed -and [string]$part.DriveLetter -match '^[A-Z]$') {
+        # Diskpart, unlike -NoDriveLetter, can assign a temporary drive letter.
+        $letterPath = [string]$part.DriveLetter + ':\'
+        Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath $letterPath -ErrorAction Stop
+    }
     New-Item -ItemType Directory -Path $MountPath -Force | Out-Null
     $wanted = $MountPath.TrimEnd('\') + '\'
     if (@($part.AccessPaths) -notcontains $wanted) {
@@ -556,15 +601,64 @@ function Invoke-TcPlan {
 
 #region Public commands -------------------------------------------------------------------------
 
+function Get-TcEmptyDatabaseSql {
+    # Only new files can enter the masked image. Preserve the names expected by attach.
+    param([string]$Database, [object[]]$Layout, [string]$DbFolder, [string]$Collation)
+    if ($Collation -notmatch '^[A-Za-z0-9_]+$') { throw 'Invalid staging collation.' }
+    $file = { param($f)
+        '(NAME = {0}, FILENAME = {1})' -f (ConvertTo-TcSqlString $f.LogicalName), (ConvertTo-TcSqlString (Join-Path $DbFolder $f.FileName))
+    }
+    $data = @($Layout | Where-Object Type -eq D | Sort-Object FileId | ForEach-Object { & $file $_ })
+    $logs = @($Layout | Where-Object Type -eq L | Sort-Object FileId | ForEach-Object { & $file $_ })
+    if (!$data.Count -or !$logs.Count) { throw 'Missing data or log file in the backup.' }
+    'CREATE DATABASE {0} ON PRIMARY {1} LOG ON {2} COLLATE {3};' -f (ConvertTo-TcQuotedName $Database), ($data -join ', '), ($logs -join ', '), $Collation
+}
+
+function Invoke-TcPackage {
+    param([string]$Tool, [ValidateSet('Export','Import')][string]$Action, [string]$Instance, [string]$Database, [string]$File)
+    # Integrated authentication to the instance checked by Assert-TcLocalInstance.
+    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $builder['Data Source'] = $Instance
+    $builder['Initial Catalog'] = $Database
+    $builder['Integrated Security'] = $true
+    $builder['Encrypt'] = $true
+    $builder['TrustServerCertificate'] = $true
+    $options = if ($Action -eq 'Export') {
+        "/SourceConnectionString:$($builder.ConnectionString)", "/TargetFile:$File", '/p:VerifyExtraction=True'
+    } else {
+        "/TargetConnectionString:$($builder.ConnectionString)", "/SourceFile:$File"
+    }
+    $output = & $Tool "/Action:$Action" @options 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "SqlPackage $Action failed (exit $LASTEXITCODE). No physical fallback. $($output | Select-Object -Last 4)"
+    }
+}
+
+function Get-TcTableCounts {
+    param([string]$Instance, [string]$Database)
+    $sql = 'SELECT QUOTENAME(SCHEMA_NAME(t.schema_id))+N''.''+QUOTENAME(t.name) AS TableName, SUM(p.rows) AS N
+            FROM sys.tables t JOIN sys.partitions p ON p.object_id=t.object_id
+            WHERE t.is_ms_shipped=0 AND p.index_id IN (0,1) GROUP BY t.schema_id,t.name;'
+    foreach ($row in (Invoke-TcSql -SqlInstance $Instance -Database $Database -Query $sql)) {
+        "$($row.TableName)=$($row.N)"
+    }
+}
+
 function New-SqlThinCloneImage {
     <#
     .SYNOPSIS
         Builds a read-only image from a full backup. Clones are created from the image.
     .DESCRIPTION
         With -PostRestoreScript (for example a masking script from New-SqlThinCloneMaskScript), the backup is
-        first restored to a staging database outside the image, the script runs there, and the result is backed
-        up and restored into the image. A backup copies only pages in use, so the old values that masking leaves
-        in freed pages and in the log never reach the image.
+        restored outside the image. SqlPackage transfers the resulting schema and rows into fresh files.
+        Review rules and validate BACPAC compatibility before distribution.
+    .PARAMETER SqlPackagePath
+        Trusted SqlPackage executable for builds with -PostRestoreScript. Defaults to SqlPackage.exe on PATH.
+    .PARAMETER CloneOperator
+        Optional trusted DOMAIN\account with an existing Windows login on the builder and clone instance.
+        Make it owner of the restored image database before detach. After detach, grant it permission
+        to modify each database file and its ACL inside the new image. Rebuild existing images
+        to use this option. This does not change share permissions or permissions on the parent VHDX.
     .EXAMPLE
         New-SqlThinCloneImage -Name AW -SqlInstance . -BackupPath D:\Backups\AdventureWorks.bak
         Dry run: prints every step, the T-SQL and the diskpart command. Add -Execute to run them.
@@ -579,7 +673,9 @@ function New-SqlThinCloneImage {
         [string]$Root = $script:DefaultRoot,
         [int]$MaximumSizeGB = 0,
         [string]$PostRestoreScript,
-        [switch]$Execute
+        [switch]$Execute,
+        [ValidatePattern('^[^\\/]+\\[^\\/]+$')][string]$CloneOperator,
+        [string]$SqlPackagePath = 'SqlPackage.exe'
     )
     $ErrorActionPreference = 'Stop'
     $rootLock = $libraryLock = $null
@@ -596,22 +692,44 @@ function New-SqlThinCloneImage {
         if ($PostRestoreScript -and -not (Test-Path -LiteralPath $PostRestoreScript)) { throw "Post-restore script not found: $PostRestoreScript" }
 
         Assert-TcLocalInstance $SqlInstance
+        if ($CloneOperator) {
+            $sid = ([Security.Principal.NTAccount]::new($CloneOperator)).Translate([Security.Principal.SecurityIdentifier])
+            $operatorSid = $sid.Value
+            $bytes = [byte[]]::new($sid.BinaryLength)
+            $sid.GetBinaryForm($bytes, 0)
+            $hex = [BitConverter]::ToString($bytes).Replace('-', '')
+            $loginSql = "SELECT 1 FROM sys.server_principals WHERE type = 'U' AND sid = 0x$hex AND name = $(ConvertTo-TcSqlString $CloneOperator);"
+            if (-not (Invoke-TcSql -SqlInstance $SqlInstance -Query $loginSql)) {
+                throw "Clone operator $CloneOperator needs a matching Windows login on $SqlInstance."
+            }
+        }
         $imageDb = "__thinclone_image_$Name"
         if (Test-TcDatabaseExists $SqlInstance $imageDb) { throw "Database $imageDb already exists on $SqlInstance." }
         $stageDb = "__thinclone_stage_$Name"
         $stageFolder = Join-Path (Join-Path $Root 'staging') $Name
-        $stageBackup = Join-Path $stageFolder "$Name.bak"
+        $package = Join-Path $stageFolder "$Name.bacpac"
+        $stageInfo = @{}
         if ($PostRestoreScript) {
+            if ($Execute) {
+                $tool = Get-Command -Name $SqlPackagePath -CommandType Application -ErrorAction SilentlyContinue
+                if (@($tool | Where-Object { $_ }).Count -ne 1) { throw 'Specify the full path of one trusted SqlPackage executable with -SqlPackagePath.' }
+                $SqlPackagePath = $tool.Source
+            }
             if (Test-TcDatabaseExists $SqlInstance $stageDb) { throw "Database $stageDb already exists on $SqlInstance (left by an earlier failed run?). Drop it first." }
             if (Test-Path -LiteralPath $stageFolder) { throw "$stageFolder already exists (left by an earlier failed run?). Delete it first." }
         }
 
         $layout = @(ConvertTo-TcFileLayout @(Invoke-TcSql -SqlInstance $SqlInstance -Query "RESTORE FILELISTONLY FROM DISK = $(ConvertTo-TcSqlString $BackupPath);"))
         $maxMB = Get-TcImageMaximumMB -Layout $layout -MaximumSizeGB $MaximumSizeGB
+        Assert-TcImageSize $layout $maxMB
+        if ($Execute) {
+            $budget = [long](($layout | Measure-Object -Property SizeBytes -Sum).Sum) + 64MB
+            Assert-TcCapacity $paths.VhdFolder $budget
+            if ($PostRestoreScript) { Assert-TcCapacity $stageFolder $budget }
+        }
         if ($maxMB -gt 2096128) { throw "The image would need $maxMB MB, over the 2 TB limit of an MBR disk. Pass a smaller -MaximumSizeGB, or use a smaller database for this version." }
         $diskpart = New-TcDiskpartLine -Kind Base -Path $paths.Vhd -MaximumMB $maxMB
-        $imageSource = if ($PostRestoreScript) { $stageBackup } else { $BackupPath }
-        $restoreSql = Get-TcRestoreSql -Database $imageDb -BackupPath $imageSource -Layout $layout -DbFolder $paths.DbFolder
+        $restoreSql = Get-TcRestoreSql -Database $imageDb -BackupPath $BackupPath -Layout $layout -DbFolder $paths.DbFolder
         $detachSql = Get-TcDetachSql $imageDb
         $accounts = @(Get-TcServiceIdentities $SqlInstance)
         $record = [pscustomobject]@{
@@ -628,7 +746,6 @@ function New-SqlThinCloneImage {
         $steps = @()
         if ($PostRestoreScript) {
             $stageRestoreSql = Get-TcRestoreSql -Database $stageDb -BackupPath $BackupPath -Layout $layout -DbFolder $stageFolder
-            $stageBackupSql = 'BACKUP DATABASE {0} TO DISK = {1} WITH INIT, COPY_ONLY, CHECKSUM;' -f (ConvertTo-TcQuotedName $stageDb), (ConvertTo-TcSqlString $stageBackup)
             $stageDropSql = 'IF DB_ID({0}) IS NOT NULL BEGIN ALTER DATABASE {1} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {1}; END;' -f (ConvertTo-TcSqlString $stageDb), (ConvertTo-TcQuotedName $stageDb)
             $steps += @(
                 New-TcStep "Create a staging folder outside the image and grant $($accounts -join ' and ') full control" (Format-TcGrant $stageFolder $accounts) {
@@ -641,8 +758,10 @@ function New-SqlThinCloneImage {
                 New-TcStep 'Run the post-restore script on the staging database (masking or clean-up)' "Script: $PostRestoreScript" {
                     Invoke-TcSqlScript -SqlInstance $SqlInstance -Database $stageDb -Path $PostRestoreScript
                 }
-                New-TcStep 'Back up the staging database (only pages in use are copied, so old values in freed pages stay behind)' $stageBackupSql {
-                    Invoke-TcSql -SqlInstance $SqlInstance -Query $stageBackupSql -NonQuery
+                New-TcStep 'Export only schema and current rows using SqlPackage' "$stageDb -> $package" {
+                    $stageInfo.Collation = (Invoke-TcSql -SqlInstance $SqlInstance -Database $stageDb -Query "SELECT DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS Collation").Collation
+                    $stageInfo.Counts = @(Get-TcTableCounts $SqlInstance $stageDb)
+                    Invoke-TcPackage $SqlPackagePath Export $SqlInstance $stageDb $package
                 }
                 New-TcStep 'Drop the staging database' $stageDropSql {
                     Assert-TcDatabaseFiles ([pscustomobject]@{ Database=$stageDb; SqlInstance=$SqlInstance; FileNames=@($layout.FileName) }) -Folder $stageFolder
@@ -665,13 +784,32 @@ function New-SqlThinCloneImage {
                 New-Item -ItemType Directory -Path $paths.DbFolder -Force | Out-Null
                 Grant-TcAccess -Path $paths.DbFolder -Accounts $accounts
             }
-            New-TcStep $(if ($PostRestoreScript) { 'Restore the staged backup into the image' } else { 'Restore the backup into the image' }) $restoreSql {
-                Invoke-TcSql -SqlInstance $SqlInstance -Query $restoreSql -NonQuery
-            }
         )
         if ($PostRestoreScript) {
-            $steps += New-TcStep 'Delete the staging folder and its backup' $stageFolder {
+            $steps += New-TcStep 'Import logical data into an empty image and verify table counts' "$package -> $imageDb" {
+                $create = Get-TcEmptyDatabaseSql $imageDb $layout $paths.DbFolder $stageInfo.Collation
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $create -NonQuery
+                Invoke-TcPackage $SqlPackagePath Import $SqlInstance $imageDb $package
+                $actual = @(Get-TcTableCounts $SqlInstance $imageDb)
+                if ($actual.Count -ne $stageInfo.Counts.Count -or ($actual.Count -and (Compare-Object $stageInfo.Counts $actual -CaseSensitive))) {
+                    throw 'Table or row count mismatch after logical import.'
+                }
+            }
+            $steps += New-TcStep 'Delete the staging folder and its package' $stageFolder {
                 Remove-Item -LiteralPath $stageFolder -Recurse -Force
+            }
+        } else {
+            $steps += New-TcStep 'Restore the backup into the image' $restoreSql {
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $restoreSql -NonQuery
+            }
+        }
+        if ($CloneOperator) {
+            # Attach can set master.owner_sid without changing the restored database's dbo SID.
+            $ownerSql = 'ALTER AUTHORIZATION ON DATABASE::{0} TO {1};' -f (ConvertTo-TcQuotedName $imageDb), (ConvertTo-TcQuotedName $CloneOperator)
+            $steps += New-TcStep "Set the restored image database owner to $CloneOperator" $ownerSql {
+                Assert-TcMount ([pscustomobject]@{ VhdPath=$paths.Vhd; MountPath=$paths.Mount })
+                Assert-TcDatabaseFiles ([pscustomobject]@{ Database=$imageDb; SqlInstance=$SqlInstance; MountPath=$paths.Mount; FileNames=@($layout.FileName) })
+                Invoke-TcSql -SqlInstance $SqlInstance -Query $ownerSql -NonQuery
             }
         }
         $steps += @(
@@ -680,6 +818,18 @@ function New-SqlThinCloneImage {
                 Assert-TcDatabaseFiles ([pscustomobject]@{ Database=$imageDb; SqlInstance=$SqlInstance; MountPath=$paths.Mount; FileNames=@($layout.FileName) })
                 Invoke-TcSql -SqlInstance $SqlInstance -Query $detachSql -NonQuery
             }
+        )
+        if ($CloneOperator) {
+            $steps += New-TcStep "Allow $CloneOperator to set access on detached database files" "Grant Modify and WRITE_DAC to $operatorSid inside the image" {
+                Assert-TcMount ([pscustomobject]@{ VhdPath=$paths.Vhd; MountPath=$paths.Mount })
+                foreach ($file in $layout) {
+                    $target = Join-Path $paths.DbFolder $file.FileName
+                    $out = & icacls.exe $target /grant "*${operatorSid}:(M,WDAC)" 2>&1
+                    if ($LASTEXITCODE -ne 0) { throw "Could not grant clone operator access to $target. $out" }
+                }
+            }
+        }
+        $steps += @(
             New-TcStep 'Dismount the image disk' $paths.Vhd {
                 Dismount-TcVhd -VhdPath $paths.Vhd -MountPath $paths.Mount
             }
@@ -747,6 +897,8 @@ function New-SqlThinClone {
         if (Test-TcDatabaseExists $SqlInstance $Name) { throw "Database $Name already exists on $SqlInstance." }
 
         $layout = @($image.Files)
+        # Reject a full volume before creating a reservation or shared marker.
+        if ($Execute) { Assert-TcCapacity $paths.VhdFolder }
         $diskpart = New-TcDiskpartLine -Kind Child -Path $paths.Vhd -ParentPath $parentPath
         $attachSql = Get-TcAttachSql -Database $Name -Layout $layout -DbFolder $paths.DbFolder
         $accounts = @(Get-TcServiceIdentities $SqlInstance)
@@ -1462,6 +1614,32 @@ function Wait-TcCondition {
     }
 }
 
+function Mount-TcEarlyLocal {
+    param($Clone, $Catalog, [string]$Root)
+    # No SQL connection is possible yet. Only trust records with explicit host
+    # ownership and a local parent that agrees with the same locked catalog.
+    if ((Get-TcProp $Clone 'HostName') -ne $env:COMPUTERNAME -or
+        (Get-TcProp $Clone 'Library') -or $Root -notmatch '^[a-z]:\\' -or
+        $Clone.ParentPath -notmatch '^[a-z]:\\') { return }
+    $server = ($Clone.SqlInstance -split '\\')[0]
+    if ($server -notin '.', '(local)', 'localhost', $env:COMPUTERNAME) { return }
+    $service = Get-TcSqlServiceName $Clone.SqlInstance
+    if ($service -notmatch '^MSSQL(SERVER|\$[\w-]+)$' -or
+        (Get-Service -Name $service -ErrorAction Stop).Status -ne 'Stopped') { return }
+    Assert-TcClonePaths $Clone $Root
+    Assert-TcName $Clone.Image 'Image name'
+    $parent = (Get-TcPaths $Root $Clone.Image Image).Vhd
+    if ($Clone.ParentPath -ne $parent -or
+        !@($Catalog.Images | Where-Object { $_.Name -eq $Clone.Image -and $_.VhdPath -eq $parent }).Count -or
+        !(Test-Path -LiteralPath $parent -PathType Leaf) -or
+        !(Test-Path -LiteralPath $Clone.VhdPath -PathType Leaf) -or
+        (Test-Path -LiteralPath (Get-TcStateFile $Root 'suspended' $Clone.Name))) { return }
+    if (Test-Path -LiteralPath (Join-Path $Clone.MountPath 'db')) { return }
+    Write-Host "Early local mount of $($Clone.Name) before $service starts."
+    Mount-TcVhd -VhdPath $Clone.VhdPath -MountPath $Clone.MountPath
+    return $true
+}
+
 function Mount-SqlThinClone {
     <#
     .SYNOPSIS
@@ -1504,6 +1682,13 @@ function Mount-SqlThinClone {
         if ($Name -and -not $targets.Count) { throw "No clone named '$Name' for this host in $Root." }
         if (-not $targets.Count) { Write-Host "No clones for $hostName in $Root; nothing to remount."; return }
 
+        $early = @{}
+        if ($Execute -and $WaitSeconds -gt 0) {
+            foreach ($c in $targets) {
+                try { if (Mount-TcEarlyLocal $c $catalog $Root) { $early[$c.Name] = $true } }
+                catch { Write-Warning "Early mount of $($c.Name) failed. Retrying after SQL startup. $_" }
+            }
+        }
         foreach ($inst in @($targets.SqlInstance | Select-Object -Unique)) {
             if ($WaitSeconds -gt 0 -and -not (Wait-TcCondition -Seconds $WaitSeconds -What "SQL Server $inst" -Test { Test-TcSqlReady $inst })) {
                 throw "SQL Server $inst did not accept connections within $WaitSeconds s."
@@ -1571,7 +1756,7 @@ function Mount-SqlThinClone {
                     $needRestart.Add($clone); throw (& $staleMessage $clone)
                 }
                 if (-not $steps.Count) {
-                    $what = if ($action.Database -eq 'Leave') { "Left $before" } else { 'Already fine' }
+                    $what = if ($action.Database -eq 'Leave') { "Left $before" } elseif ($early[$clone.Name]) { 'Mounted before SQL startup' } else { 'Already fine' }
                     Write-Host "Clone '$($clone.Name)': mounted, database $before; nothing to do."
                     $results.Add([pscustomobject]@{ Name = $clone.Name; Before = $before; After = $before; Result = $what }); continue
                 }
@@ -1736,6 +1921,8 @@ function Watch-SqlThinCloneLibrary {
                         $watchLock = Enter-TcLock $Root
                         $current = Get-TcRemountTargets (Read-TcCatalog $Root) $hostName $clone.Name
                         if (-not $current -or $current.ParentPath -ne $image -or $current.CreatedUtc -ne $clone.CreatedUtc) { continue }
+                        if ((Get-TcProp $current 'Reservation') -ne (Get-TcProp $clone 'Reservation')) { continue }
+                        if (Test-Path -LiteralPath (Get-TcStateFile $Root 'suspended' $current.Name)) { continue }
                         $clone = $current
                     }
                     $state = Get-TcDatabaseState $clone.SqlInstance $clone.Database
@@ -1749,8 +1936,9 @@ function Watch-SqlThinCloneLibrary {
                     & $log "  $($clone.Name): took $($clone.Database) offline."
                 }
                 catch {
-                    # A busy catalog must not permanently suppress the watcher.
-                    if (-not $watchLock -and $Execute) { $missed[$image] = $Misses - 1 }
+                    # Retry transient failures even after taking the lock (for example SQL still starting).
+                    # A recorded suspension is excluded on the next round and handled by remount.
+                    if ($Execute) { $missed[$image] = $Misses - 1 }
                     & $log "  $($clone.Name): could not take it offline ($($_.Exception.Message)); the start-up task will deal with it once the share is back."
                 }
                 finally { if ($watchLock) { $watchLock.Dispose() } }
