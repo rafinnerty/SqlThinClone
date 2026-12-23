@@ -545,6 +545,33 @@ function Read-TcLibraryImage {
     Get-Content -LiteralPath $p.Manifest -Raw | ConvertFrom-Json
 }
 
+function Test-TcLibraryImageManifest {
+    # True when a library *.json file is a SqlThinClone image manifest. Shared folders often
+    # contain unrelated JSON; listing must skip those without throwing. A valid manifest has
+    # a matching image Name and a Files layout, which is what Publish-SqlThinCloneImage writes.
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$ManifestPath
+    )
+    if (-not (Test-TcName $Name)) { return $false }
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) { return $false }
+    try {
+        $raw = Get-Content -LiteralPath $ManifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch { return $false }
+    if (-not $raw) { return $false }
+    $manifestName = [string](Get-TcProp $raw 'Name')
+    if (-not $manifestName -or $manifestName -ne $Name) { return $false }
+    $filesProp = Get-TcProp $raw 'Files'
+    if ($null -eq $filesProp) { return $false }
+    $files = @($filesProp)
+    if (-not $files.Count) { return $false }
+    foreach ($f in $files) {
+        if (-not $f -or -not (Get-TcProp $f 'FileName')) { return $false }
+    }
+    return $true
+}
+
 function Get-TcLibraryClones {
     param([Parameter(Mandatory)][string]$Library, [Parameter(Mandatory)][string]$Name)
     $folder = (Get-TcLibraryPaths $Library $Name).ClonesFolder
@@ -678,7 +705,9 @@ function New-SqlThinCloneImage {
         [string]$SqlPackagePath = 'SqlPackage.exe'
     )
     $ErrorActionPreference = 'Stop'
-    $rootLock = $libraryLock = $null
+    # Image creation writes only to the local root catalog. Publishing to a shared library is a
+    # separate command and takes the library lock there, so this function never needs $libraryLock.
+    $rootLock = $null
     try {
         if ($Execute) {
             if (-not (Test-Path -LiteralPath $Root)) { [void](New-Item -ItemType Directory -Path $Root -Force) }
@@ -845,7 +874,6 @@ function New-SqlThinCloneImage {
         Invoke-TcPlan -TcSteps $steps -TcExecute:$Execute -TcTitle "New image '$Name' from $BackupPath"
     }
     finally {
-        if ($libraryLock) { $libraryLock.Dispose() }
         if ($rootLock) { $rootLock.Dispose() }
     }
 }
@@ -980,7 +1008,7 @@ function Get-SqlThinClone {
         # Images in a shared library, with every host's clones of each.
         foreach ($m in @(Get-ChildItem -LiteralPath $Library -Filter '*.json' -File -ErrorAction Stop)) {
             $name = [IO.Path]::GetFileNameWithoutExtension($m.Name)
-            if (-not (Test-TcName $name)) { continue }
+            if (-not (Test-TcLibraryImageManifest -Name $name -ManifestPath $m.FullName)) { continue }
             $p = Get-TcLibraryPaths $Library $name
             $clones = @(Get-TcLibraryClones $Library $name)
             [pscustomobject]@{ Kind = 'Image'; Name = $name; Image = $null; Database = $null; SizeMB = (& $size $p.Vhd); Clones = $clones.Count; CreatedUtc = (Get-TcProp (Read-TcLibraryImage $Library $name) 'CreatedUtc'); Path = $p.Vhd }
@@ -2067,4 +2095,383 @@ function Register-SqlThinCloneStartupTask {
 
 #endregion
 
-Export-ModuleMember -Function Repair-SqlThinClone, New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage, Publish-SqlThinCloneImage, New-SqlThinCloneMaskScript, Mount-SqlThinClone, Register-SqlThinCloneStartupTask, Suspend-SqlThinClone, Watch-SqlThinCloneLibrary
+#region Prerequisites preflight ----------------------------------------------------------------
+
+function New-TcCheckResult {
+    param(
+        [Parameter(Mandatory)][string]$Check,
+        [Parameter(Mandatory)][ValidateSet('Pass', 'Warn', 'Fail', 'Skip')][string]$Status,
+        [string]$Detail = '',
+        [string]$Action = ''
+    )
+    [pscustomobject]@{
+        Check  = $Check
+        Status = $Status
+        Detail = $Detail
+        Action = $Action
+    }
+}
+
+function Test-TcIsWindowsHost {
+    return ($env:OS -eq 'Windows_NT')
+}
+
+function Get-TcExistingPath {
+    param([Parameter(Mandatory)][string]$Path)
+    try { $directory = [IO.Path]::GetFullPath($Path) }
+    catch { return $null }
+    while ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        $parent = Split-Path -Parent $directory
+        if (-not $parent -or $parent -eq $directory) { return $null }
+        $directory = $parent
+    }
+    if ($directory -and (Test-Path -LiteralPath $directory)) { return $directory }
+    return $null
+}
+
+function Test-TcUncPath {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    return ($Path -match '^\\\\' -or $Path -match '^//')
+}
+
+function Get-TcPathFileSystem {
+    param([Parameter(Mandatory)][string]$Path)
+    $existing = Get-TcExistingPath $Path
+    if (-not $existing) { return $null }
+    if (Test-TcIsWindowsHost) {
+        try {
+            $volume = Get-Volume -FilePath $existing -ErrorAction Stop
+            if ($volume -and $volume.FileSystem) { return [string]$volume.FileSystem }
+        }
+        catch { }
+    }
+    try {
+        $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($existing))
+        if ($root) { return [IO.DriveInfo]::new($root).DriveFormat }
+    }
+    catch { }
+    return $null
+}
+
+function Test-TcElevatedAdministrator {
+    if (-not (Test-TcIsWindowsHost)) { return $false }
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal $identity
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch { return $false }
+}
+
+function Test-TcDiskpartAvailable {
+    if (-not (Test-TcIsWindowsHost)) { return $false }
+    $diskpart = Join-Path $env:SystemRoot 'System32\diskpart.exe'
+    if (Test-Path -LiteralPath $diskpart -PathType Leaf) { return $true }
+    return [bool](Get-Command -Name 'diskpart.exe' -CommandType Application -ErrorAction SilentlyContinue)
+}
+
+function Test-TcVhdxSupport {
+    if (-not (Test-TcIsWindowsHost)) { return $false }
+    $mount = Get-Command -Name 'Mount-DiskImage' -ErrorAction SilentlyContinue
+    $getImage = Get-Command -Name 'Get-DiskImage' -ErrorAction SilentlyContinue
+    return [bool]($mount -and $getImage)
+}
+
+function Test-TcCommandAvailable {
+    param([Parameter(Mandatory)][string]$Name)
+    $cmd = @(Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_ })
+    return ($cmd.Count -ge 1)
+}
+
+function Test-TcDbatoolsAvailable {
+    return [bool](@(Get-Module -ListAvailable -Name 'dbatools' -ErrorAction SilentlyContinue).Count)
+}
+
+function ConvertTo-TcSidValue {
+    param([Parameter(Mandatory)][string]$Identity)
+    try {
+        if ($Identity -match '^S-1-') { return $Identity }
+        return ([Security.Principal.NTAccount]::new($Identity)).Translate([Security.Principal.SecurityIdentifier]).Value
+    }
+    catch { return $null }
+}
+
+function Test-TcAccountHasFolderAccess {
+    # Best-effort read of the folder ACL. Does not change permissions. Returns $true, $false, or $null when unknown.
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string[]]$Accounts
+    )
+    if (-not (Test-TcIsWindowsHost)) { return $null }
+    $existing = Get-TcExistingPath $Path
+    if (-not $existing) { return $null }
+    try { $acl = Get-Acl -LiteralPath $existing -ErrorAction Stop }
+    catch { return $null }
+
+    $wanted = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($account in $Accounts) {
+        if (-not $account) { continue }
+        [void]$wanted.Add($account)
+        $sid = ConvertTo-TcSidValue $account
+        if ($sid) { [void]$wanted.Add($sid) }
+    }
+    # Everyone / Authenticated Users can grant effective access. Administrators on the folder
+    # does not mean the SQL Server service account can read the files.
+    foreach ($wellKnown in @('S-1-1-0', 'S-1-5-11')) { [void]$wanted.Add($wellKnown) }
+
+    $needed = [Security.AccessControl.FileSystemRights]::Read -bor [Security.AccessControl.FileSystemRights]::Write
+    $modify = [Security.AccessControl.FileSystemRights]::Modify
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    $sawAllow = $false
+    foreach ($rule in @($acl.Access)) {
+        $id = [string]$rule.IdentityReference
+        $sid = ConvertTo-TcSidValue $id
+        $match = $wanted.Contains($id) -or ($sid -and $wanted.Contains($sid))
+        if (-not $match) { continue }
+        $rights = $rule.FileSystemRights
+        $hasWrite = (($rights -band $needed) -eq $needed) -or (($rights -band $modify) -eq $modify) -or (($rights -band $full) -eq $full)
+        if (-not $hasWrite) { continue }
+        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny) { return $false }
+        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) { $sawAllow = $true }
+    }
+    if ($sawAllow) { return $true }
+    return $false
+}
+
+function Test-TcSqlConnect {
+    param([Parameter(Mandatory)][string]$SqlInstance, [int]$TimeoutSeconds = 5)
+    $conn = New-Object System.Data.SqlClient.SqlConnection "Data Source=$SqlInstance;Initial Catalog=master;Integrated Security=True;Application Name=SqlThinClone;Connect Timeout=$TimeoutSeconds"
+    try { $conn.Open(); return $true }
+    catch { return $false }
+    finally { $conn.Dispose() }
+}
+
+function Test-SqlThinClonePrerequisites {
+    <#
+    .SYNOPSIS
+        Checks whether this host can run SqlThinClone, without changing anything.
+    .DESCRIPTION
+        Read-only preflight (doctor) command. Returns one object per check with Check, Status
+        (Pass, Warn, Fail or Skip), Detail and Action. Environment mismatches are reported as
+        results rather than thrown as errors. Run this before the first -Execute on a new host.
+    .PARAMETER Root
+        Local folder that will hold images, clones and the catalog. Defaults to C:\SqlThinClone.
+        The folder does not need to exist yet; the parent volume is checked instead.
+    .PARAMETER Library
+        Optional shared library folder to check for reachability and free space.
+    .PARAMETER SqlInstance
+        SQL Server instance on this host. Defaults to '.'.
+    .PARAMETER IncludeMasking
+        Treat dbatools and SqlPackage as required. Without this switch those tools are advisory.
+    .PARAMETER SqlPackagePath
+        SqlPackage executable to look for when masking tools are checked. Defaults to SqlPackage.exe on PATH.
+    .PARAMETER MinimumFreeBytes
+        Free-space floor for -Root. Defaults to 64 MiB, matching clone creation.
+    .EXAMPLE
+        Test-SqlThinClonePrerequisites -Root D:\SqlThinClone -SqlInstance . | Format-Table Check, Status, Detail, Action
+    .EXAMPLE
+        Test-SqlThinClonePrerequisites -Root D:\SqlThinClone -Library \\files\SqlImages -IncludeMasking
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Root = $script:DefaultRoot,
+        [string]$Library,
+        [string]$SqlInstance = '.',
+        [switch]$IncludeMasking,
+        [string]$SqlPackagePath = 'SqlPackage.exe',
+        [long]$MinimumFreeBytes = 64MB
+    )
+
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+
+    if (-not (Test-TcIsWindowsHost)) {
+        $results.Add((New-TcCheckResult -Check 'Windows' -Status Fail -Detail 'SqlThinClone mounts VHDX disks and runs on Windows SQL Server hosts only.' -Action 'Run the module on Windows Server 2016 or later, or Windows 10 or later.'))
+    }
+    else {
+        $results.Add((New-TcCheckResult -Check 'Windows' -Status Pass -Detail 'This session is running on Windows.' -Action ''))
+    }
+
+    if (Test-TcElevatedAdministrator) {
+        $results.Add((New-TcCheckResult -Check 'Administrator' -Status Pass -Detail 'The current session is elevated.' -Action ''))
+    }
+    else {
+        $results.Add((New-TcCheckResult -Check 'Administrator' -Status Fail -Detail 'diskpart and VHDX mount points require an elevated Administrator session.' -Action 'Start Windows PowerShell or PowerShell 7 with Run as administrator, then retry.'))
+    }
+
+    if (Test-TcDiskpartAvailable) {
+        $results.Add((New-TcCheckResult -Check 'diskpart' -Status Pass -Detail 'diskpart.exe is available.' -Action ''))
+    }
+    else {
+        $results.Add((New-TcCheckResult -Check 'diskpart' -Status Fail -Detail 'diskpart.exe was not found. Image and clone disks are created with diskpart.' -Action 'Use a supported Windows edition that includes diskpart, and run from an elevated session.'))
+    }
+
+    if (Test-TcVhdxSupport) {
+        $results.Add((New-TcCheckResult -Check 'VHDX support' -Status Pass -Detail 'Mount-DiskImage and Get-DiskImage are available.' -Action ''))
+    }
+    else {
+        $results.Add((New-TcCheckResult -Check 'VHDX support' -Status Fail -Detail 'The Windows Storage cmdlets needed to mount VHDX files are not available.' -Action 'Enable the Storage module / Windows feature that provides Mount-DiskImage, then retry.'))
+    }
+
+    $rootFull = $null
+    try { $rootFull = [IO.Path]::GetFullPath($Root) } catch { $rootFull = $null }
+    if (-not $Root -or -not $rootFull) {
+        $results.Add((New-TcCheckResult -Check 'Root path' -Status Fail -Detail "Root '$Root' is not a valid path." -Action 'Pass an absolute local folder such as D:\SqlThinClone.'))
+    }
+    elseif ((Test-TcUncPath $Root) -or (Test-TcUncPath $rootFull)) {
+        $results.Add((New-TcCheckResult -Check 'Root path' -Status Fail -Detail "Root '$Root' is a UNC path. VHDX mount points require a local folder." -Action 'Use a local NTFS path for -Root. Put shared images on -Library instead.'))
+    }
+    else {
+        $rootExists = Test-Path -LiteralPath $rootFull
+        $existing = Get-TcExistingPath $rootFull
+        if (-not $existing) {
+            $results.Add((New-TcCheckResult -Check 'Root path' -Status Fail -Detail "Cannot locate a parent folder for '$rootFull'." -Action 'Create the drive or parent folder, then retry.'))
+        }
+        elseif ($rootExists -and -not (Test-Path -LiteralPath $rootFull -PathType Container)) {
+            $results.Add((New-TcCheckResult -Check 'Root path' -Status Fail -Detail "'$rootFull' exists and is not a folder." -Action 'Choose a different -Root folder.'))
+        }
+        elseif (-not $rootExists) {
+            $results.Add((New-TcCheckResult -Check 'Root path' -Status Warn -Detail "'$rootFull' does not exist yet. The first -Execute run will create it. Parent '$existing' is reachable." -Action 'Create the folder in advance if you need to set ACLs before building images.'))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'Root path' -Status Pass -Detail "'$rootFull' is a local folder." -Action ''))
+        }
+
+        $fs = Get-TcPathFileSystem $rootFull
+        if (-not $fs) {
+            $results.Add((New-TcCheckResult -Check 'Root filesystem' -Status Warn -Detail "Could not determine the filesystem for '$rootFull'." -Action 'Confirm the volume is local NTFS. VHDX mount points require NTFS.'))
+        }
+        elseif ($fs -eq 'NTFS') {
+            $results.Add((New-TcCheckResult -Check 'Root filesystem' -Status Pass -Detail "'$rootFull' is on NTFS." -Action ''))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'Root filesystem' -Status Fail -Detail "'$rootFull' is on $fs. VHDX mount points require NTFS." -Action 'Move -Root to a local NTFS volume.'))
+        }
+
+        try {
+            $free = Get-TcFreeBytes $rootFull
+            $freeMB = [math]::Round($free / 1MB, 1)
+            if ($free -lt $MinimumFreeBytes) {
+                $needMB = [math]::Round($MinimumFreeBytes / 1MB, 1)
+                $results.Add((New-TcCheckResult -Check 'Root free space' -Status Fail -Detail "'$rootFull' has $freeMB MiB free; at least $needMB MiB is required to start a clone." -Action 'Free space on the volume, or choose another -Root.'))
+            }
+            else {
+                $results.Add((New-TcCheckResult -Check 'Root free space' -Status Pass -Detail "'$rootFull' has $freeMB MiB free." -Action 'Image builds need space for the database files plus 64 MiB of headroom, and clones need room to grow.'))
+            }
+        }
+        catch {
+            $results.Add((New-TcCheckResult -Check 'Root free space' -Status Fail -Detail "Could not read free space for '$rootFull': $($_.Exception.Message)" -Action 'Confirm the volume is online and readable.'))
+        }
+    }
+
+    if ($Library) {
+        $libFull = $Library.TrimEnd('\', '/')
+        if (-not (Test-Path -LiteralPath $libFull -PathType Container)) {
+            $results.Add((New-TcCheckResult -Check 'Library path' -Status Fail -Detail "Library folder not found or not reachable: $Library" -Action 'Confirm the share is online and this account can read it.'))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'Library path' -Status Pass -Detail "Library folder is reachable: $libFull" -Action ''))
+            try {
+                $libFree = Get-TcFreeBytes $libFull
+                $libFreeMB = [math]::Round($libFree / 1MB, 1)
+                if ($libFree -lt $MinimumFreeBytes) {
+                    $results.Add((New-TcCheckResult -Check 'Library free space' -Status Warn -Detail "Library '$libFull' has $libFreeMB MiB free." -Action 'Publishing an image needs space for the VHDX copy. Clone hosts write locally, but the share still needs room to publish.'))
+                }
+                else {
+                    $results.Add((New-TcCheckResult -Check 'Library free space' -Status Pass -Detail "Library '$libFull' has $libFreeMB MiB free." -Action ''))
+                }
+            }
+            catch {
+                $results.Add((New-TcCheckResult -Check 'Library free space' -Status Warn -Detail "Could not read free space for library '$libFull': $($_.Exception.Message)" -Action 'Confirm the share reports volume information, or check free space on the file server.'))
+            }
+        }
+    }
+
+    $sqlReady = $false
+    if (-not $SqlInstance) {
+        $results.Add((New-TcCheckResult -Check 'SQL Server connectivity' -Status Fail -Detail 'No -SqlInstance was supplied.' -Action 'Pass the local instance name, for example -SqlInstance .'))
+    }
+    elseif (-not (Test-TcSqlConnect $SqlInstance)) {
+        $results.Add((New-TcCheckResult -Check 'SQL Server connectivity' -Status Fail -Detail "Cannot connect to SQL Server instance '$SqlInstance' with the current Windows login." -Action 'Run on the SQL Server host, start the instance, and use a login that can open master.'))
+        $results.Add((New-TcCheckResult -Check 'SQL Server service account access' -Status Skip -Detail 'Skipped because SQL Server was not reachable.' -Action 'Re-run after SQL Server accepts connections. The module does not change -Root ACLs.'))
+    }
+    else {
+        $sqlReady = $true
+        $results.Add((New-TcCheckResult -Check 'SQL Server connectivity' -Status Pass -Detail "Connected to '$SqlInstance'." -Action ''))
+        try {
+            $row = @(Invoke-TcSql -SqlInstance $SqlInstance -Query "SELECT CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(128)) AS HostName;")[0]
+            $sqlHost = [string]$row.HostName
+            if ($sqlHost -and $env:COMPUTERNAME -and $sqlHost -ne $env:COMPUTERNAME) {
+                $results.Add((New-TcCheckResult -Check 'SQL Server local instance' -Status Fail -Detail "'$SqlInstance' runs on $sqlHost, not on this machine ($env:COMPUTERNAME)." -Action 'Run SqlThinClone on the SQL Server host. Disks are mounted locally.'))
+            }
+            else {
+                $results.Add((New-TcCheckResult -Check 'SQL Server local instance' -Status Pass -Detail "Instance '$SqlInstance' is on this host." -Action ''))
+            }
+        }
+        catch {
+            $results.Add((New-TcCheckResult -Check 'SQL Server local instance' -Status Warn -Detail "Connected, but could not confirm the instance is local: $($_.Exception.Message)" -Action 'Confirm -SqlInstance is the local SQL Server.'))
+        }
+    }
+
+    if ($sqlReady) {
+        try {
+            $accounts = @(Get-TcServiceIdentities $SqlInstance)
+            $access = Test-TcAccountHasFolderAccess -Path $Root -Accounts $accounts
+            $who = ($accounts -join ' and ')
+            if ($null -eq $access) {
+                $results.Add((New-TcCheckResult -Check 'SQL Server service account access' -Status Warn -Detail "Could not confirm whether $who can read and write '$Root'." -Action "Grant $who Modify on -Root. SqlThinClone does not change root ACLs."))
+            }
+            elseif ($access) {
+                $results.Add((New-TcCheckResult -Check 'SQL Server service account access' -Status Pass -Detail "$who appears to have read/write access on '$Root' or its parent." -Action ''))
+            }
+            else {
+                $results.Add((New-TcCheckResult -Check 'SQL Server service account access' -Status Fail -Detail "$who does not appear to have read/write access on '$Root'." -Action "Grant $who Modify on -Root (and inheritance to child folders). SqlThinClone does not change root ACLs."))
+            }
+        }
+        catch {
+            $results.Add((New-TcCheckResult -Check 'SQL Server service account access' -Status Warn -Detail "Could not read the SQL Server service account: $($_.Exception.Message)" -Action 'Confirm the login can read sys.dm_server_services, then grant the service account Modify on -Root. The module does not change root ACLs.'))
+        }
+    }
+
+    $dbatools = Test-TcDbatoolsAvailable
+    $sqlPackage = Test-TcCommandAvailable $SqlPackagePath
+    if ($IncludeMasking) {
+        if ($dbatools) {
+            $results.Add((New-TcCheckResult -Check 'dbatools' -Status Pass -Detail 'dbatools is installed.' -Action ''))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'dbatools' -Status Fail -Detail 'dbatools is not installed. Masking discovery uses Invoke-DbaDbPiiScan and New-DbaDbMaskingConfig.' -Action 'Install dbatools, or omit -IncludeMasking if this host will not scan for personal data.'))
+        }
+        if ($sqlPackage) {
+            $results.Add((New-TcCheckResult -Check 'SqlPackage' -Status Pass -Detail "Found $SqlPackagePath." -Action ''))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'SqlPackage' -Status Fail -Detail "SqlPackage was not found at '$SqlPackagePath'. Scripted image builds need it for BACPAC export and import." -Action 'Install Microsoft SqlPackage and pass -SqlPackagePath, or omit -IncludeMasking if this host will not run -PostRestoreScript builds.'))
+        }
+    }
+    else {
+        if ($dbatools) {
+            $results.Add((New-TcCheckResult -Check 'dbatools' -Status Pass -Detail 'dbatools is installed.' -Action ''))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'dbatools' -Status Skip -Detail 'dbatools is not installed. It is only needed to scan for personal data before masking.' -Action 'Install dbatools if you will generate masking configs, or re-run with -IncludeMasking to treat this as required.'))
+        }
+        if ($sqlPackage) {
+            $results.Add((New-TcCheckResult -Check 'SqlPackage' -Status Pass -Detail "Found $SqlPackagePath." -Action ''))
+        }
+        else {
+            $results.Add((New-TcCheckResult -Check 'SqlPackage' -Status Skip -Detail "SqlPackage was not found at '$SqlPackagePath'. Ordinary image builds do not need it." -Action 'Install Microsoft SqlPackage before a -PostRestoreScript build, or re-run with -IncludeMasking to treat this as required.'))
+        }
+    }
+
+    }
+    catch {
+        $results.Add((New-TcCheckResult -Check 'Preflight' -Status Fail -Detail $_.Exception.Message -Action 'Re-run Test-SqlThinClonePrerequisites after correcting the reported host or path problem. The command does not change the machine.'))
+    }
+
+    return $results.ToArray()
+}
+
+#endregion
+
+Export-ModuleMember -Function Repair-SqlThinClone, New-SqlThinCloneImage, New-SqlThinClone, Get-SqlThinClone, Remove-SqlThinClone, Remove-SqlThinCloneImage, Publish-SqlThinCloneImage, New-SqlThinCloneMaskScript, Mount-SqlThinClone, Register-SqlThinCloneStartupTask, Suspend-SqlThinClone, Watch-SqlThinCloneLibrary, Test-SqlThinClonePrerequisites

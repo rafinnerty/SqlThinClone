@@ -40,10 +40,11 @@ Use one absolute local root per host and a separate, trusted library directory. 
 
 ## How to provision and maintain a clone
 
-The module exports twelve PowerShell commands. This page covers the six local lifecycle commands. The following sections cover masking, recovery and optional sharing.
+The module exports thirteen PowerShell commands. This page covers the six local lifecycle commands. The following sections cover masking, recovery and optional sharing.
 
 | Command | Behaviour and safeguards |
 |---|---|
+| Test-SqlThinClonePrerequisites | Read-only host check. Reports elevation, diskpart/VHDX, local NTFS `-Root`, free space, SQL connectivity and service-account access as Pass/Warn/Fail/Skip. Does not change disks, databases or ACLs. |
 | New-SqlThinCloneImage | Read a local full backup’s file layout, allocate a VHDX, restore the database, detach it and mark the parent read-only. Scripted builds take the separate route in the masking section. |
 | New-SqlThinClone | Reserve a name, create a differencing disk, mount it and attach the database. Validate files before recording Ready. Review login mappings and orphaned users. |
 | Get-SqlThinClone | List local or library images, dependencies, clone states, paths and file sizes. Use the same root as the provisioning task. |

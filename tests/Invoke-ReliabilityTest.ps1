@@ -71,6 +71,9 @@ try {
         $layout = @([pscustomobject]@{FileName='d.mdf';Type='D';FileId=1},[pscustomobject]@{FileName='l.ldf';Type='L';FileId=2})
         Set-Content $p.Vhd 'image'
         Write-TcJsonFile ([pscustomobject]@{Name='AW';Files=$layout}) $p.Manifest
+        Set-Content (Join-Path $lib 'notes.json') '{"unrelated":true}'
+        Set-Content (Join-Path $lib 'broken.json') 'not-json'
+        Check 'library listing ignores stray JSON files' ((@(Get-SqlThinClone -Library $lib | Where-Object Kind -eq 'Image').Name -join ',') -eq 'AW')
         $test = @{failAfterAttach=$true; attached=$false; wrong=$false; failDelete=$true; reserved=$false}
         function Assert-TcLocalInstance {}
         function Get-TcServiceIdentities { 'test' }
