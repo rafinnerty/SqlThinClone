@@ -2,7 +2,7 @@
 
 23 December 2026 · Windows Server 2022 · SQL Server 2025 · Hyper-V · v0.5.0-rc.2
 
-This report covers an isolated candidate tested in separate catalogs alongside RC1. Permanent catalog tasks remained on RC1. The two SQL guests hold independent golden images. During the crash test SQL1 acted as a remote client and journal writer only.
+This report covers an isolated candidate tested in separate catalogs alongside RC1. Permanent tasks remained on RC1 during isolated testing. The subsequent upgrade is described below. The two SQL guests hold independent golden images. During the crash test SQL1 acted as a remote client and journal writer only.
 
 ## Masking
 
@@ -52,7 +52,7 @@ With the source image local to SQL2, SQL1 sent numbered transactions and durably
 
 The RC1 SQL events named the test MDF and LDF before SQL2 could mount the clone. Disk warnings named the guest's transient disk 2 around disk recovery. These observations do not establish a host hardware fault. On RC2 the transcript recorded the standard mount API refusing the dirty image, successful log replay via diskpart, and an early mount before MSSQLSERVER startup. SQL saw the database online. No matching SQL or storage warnings appeared in the queried guest logs between boot and validation. This is a single observed recovery. It does not guarantee startup ordering on another machine.
 
-Run IDs: C27ed6ee9a (lifecycle), Q218796514 (versioning, masking, operator and interruption), QL4dff8a77 (capacity) and PX275f0c99 (power). Tested module SHA-256: `EA2C33E29A1FFB6007DB342C01A0D780ADE12B359E2FDB94C357589D3AF87C66`.
+Tested module SHA-256: `EA2C33E29A1FFB6007DB342C01A0D780ADE12B359E2FDB94C357589D3AF87C66`.
 
 ## Packaged smoke tests
 
@@ -65,3 +65,11 @@ SQL1 opened six databases and SQL2 opened four. Each made three Kerberos connect
 This report supersedes the pending status in the initial local RC2 archive. The module and test scripts are unchanged from the v0.5.0-rc.2 tag.
 
 The large StackOverflow2013 performance profile was measured on RC1 and was not repeated for RC2. These results cover local Windows cloning and a disposable synthetic mask, without a production deployment or an external release.
+
+## Permanent installation and cold restart
+
+After isolated testing, both Windows hosts loaded RC2 from their scheduled-task and default module paths. All five remount tasks returned success. Both watchers ran. The first post-installation check omitted the required SQL instance. The corrected test created a local clone per server, wrote and read a marker, ran CHECKDB and removed each clone.
+
+In a second test each host had one writable child of its own local parent. The two SQL guests and domain controller shut down gracefully. Both remount tasks ran 82 seconds after boot and returned success. Both databases retained their distinct markers, accepted a fresh write and passed CHECKDB. The test clones were removed and each local parent retained. Final domain, share, Kerberos and database checks passed.
+
+This qualifies the tested local configuration for disposable development and testing. Shared-parent failover, sensitive-data certification and production use remain outside the scope. The [adoption guide](ADOPTION.md) describes what to check in a new environment.

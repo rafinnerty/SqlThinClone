@@ -1,12 +1,12 @@
 # SqlThinClone v0.5.0-rc.2
 
-Local evaluation candidate for disposable SQL Server databases. Read the [README](README.md) before installing. This is a local build. It does not update existing images, permanent scheduled tasks or other hosts.
+Local evaluation candidate for disposable SQL Server databases. Read the [README](README.md) before installing. The [adoption guide](ADOPTION.md) describes the independent local configuration tested on two hosts. This technical preview requires manual installation. It does not update existing images, permanent scheduled tasks or other hosts.
 
 ## Upgrade from RC1
 
 Treat existing RC1 masked images and their clones as potentially containing original data. Restrict access, review any earlier distribution and rebuild from trusted backups. Do not overwrite an image that still has children. Validate the new generation before retiring the previous one.
 
-Stop catalog writers and scheduled tasks before changing a live installation. Save the catalog and independent backups. Deploy the same version to every writer of that catalog, verify the task module paths and restart the watcher if in use. The lab regression used isolated catalogs and left the RC1 installation in service.
+Stop catalog writers and scheduled tasks before changing a live installation. Save the catalog and independent backups. Deploy the same version to every writer of that catalog, verify the task module paths and restart the watcher if in use. After isolated regression testing, both lab hosts were upgraded and passed a coordinated cold restart with active local clones.
 
 ## Three changes
 

@@ -6,6 +6,8 @@ Ten developers who each need their own copy of a 500 GB database normally need 5
 
 > **v0.5.0-rc.2** is for lab evaluation. Read the [RC2 release notes](RELEASE-v0.5.0-rc.2.md) before upgrading. RC1 masked images may retain original values in database metadata. Rebuild from trusted backups before distributing a masked image. This is an independent project unaffiliated with Redgate.
 
+Read the [technical adoption guide](ADOPTION.md) for the local architecture, worked examples, trade-offs and pilot checklist. The [completed qualification report](RC2-QUALIFICATION.md) covers the tested module and the final recovery checks. Shared-parent SMB cloning remains experimental.
+
 ## Upgrading to v0.5
 
 Stop other writers and scheduled tasks before upgrading. Back up each catalog and the library metadata. Upgrade **all** writers and restart any running watcher with the new module before resuming operations. A v0.4 writer ignores the new locks and reservation states. Existing catalog entries without a state are treated as ready. The first successful write adds schema version 1.
@@ -110,7 +112,7 @@ New-DbaDbMaskingConfig -SqlInstance sql1 -Database Sales -Path .\mask
 
 # 3. Turn the reviewed rules into one set-based T-SQL script, read it, then build the image with it.
 New-SqlThinCloneMaskScript -ConfigPath .\mask\SQL1.Sales.DataMaskingConfig.json -OutFile .\mask-sales.sql
-New-SqlThinCloneImage -Name SalesMasked -SqlInstance . -BackupPath D:\Backups\Sales.bak -PostRestoreScript .\mask-sales.sql -SqlPackagePath "C:\Program Files\RAFSqlPackage\SqlPackage.exe" -Execute
+New-SqlThinCloneImage -Name SalesMasked -SqlInstance . -BackupPath D:\Backups\Sales.bak -PostRestoreScript .\mask-sales.sql -SqlPackagePath "C:\Program Files\SqlPackage\SqlPackage.exe" -Execute
 ```
 
 dbatools finds personal data well but masks one row at a time (about 10 rows a second in the lab), and an interrupted run leaves a half-masked database. The generated script instead:
@@ -370,7 +372,7 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 For an elevated, disposable Windows lab the following regression uses a **synthetic** fixture. The base folder must already exist and be writable by the operator and SQL Server. It scans both images for known markers and checks relationships in a clone. Omit `-Execute` for a preview.
 
 ```powershell
-.\tests\Invoke-MaskingRegression.ps1 -BaseFolder T:\PrivateFixture -SqlPackagePath "C:\Program Files\RAFSqlPackage\SqlPackage.exe" -Execute
+.\tests\Invoke-MaskingRegression.ps1 -BaseFolder T:\PrivateFixture -SqlPackagePath "C:\Program Files\SqlPackage\SqlPackage.exe" -Execute
 ```
 
 Offline tests:
