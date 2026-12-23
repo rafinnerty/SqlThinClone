@@ -1215,7 +1215,7 @@ function Publish-SqlThinCloneImage {
         their own local differencing disk. The local image is left in place; remove it with
         Remove-SqlThinCloneImage once the library copy is in use.
     .EXAMPLE
-        Publish-SqlThinCloneImage -Name SO2013 -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+        Publish-SqlThinCloneImage -Name SO2013 -Root D:\SqlThinClone -Library \\files\SqlImages -Execute
         New-SqlThinClone -Name dev_bob -ImageName SO2013 -Library \\files\SqlImages -SqlInstance . -Execute
     #>
     [CmdletBinding()]
@@ -1664,7 +1664,7 @@ function Mount-SqlThinClone {
         restarted automatically, which disconnects every database on the instance: use it only on a server
         that is there for clones.
     .EXAMPLE
-        Mount-SqlThinClone -Root S:\SqlThinClone
+        Mount-SqlThinClone -Root D:\SqlThinClone
         Dry run: shows which clones need remounting and what would be done.
     #>
     [CmdletBinding()]
@@ -1831,7 +1831,7 @@ function Suspend-SqlThinClone {
         disks and brings the databases online. A database someone else had already taken OFFLINE is left as it is.
         Run it on every host that has clones of the library.
     .EXAMPLE
-        Suspend-SqlThinClone -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+        Suspend-SqlThinClone -Root D:\SqlThinClone -Library \\files\SqlImages -Execute
     #>
     [CmdletBinding()]
     param([string]$Root = $script:DefaultRoot, [string]$Library, [string]$Name, [switch]$Execute)
@@ -1994,7 +1994,7 @@ function Register-SqlThinCloneStartupTask {
         share went away while its database stayed ONLINE; see Mount-SqlThinClone). It disconnects every database
         on the instance, so use it only on a server that is there for clones.
     .EXAMPLE
-        Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_thinclone$' -SqlInstance . -Root S:\SqlThinClone
+        Register-SqlThinCloneStartupTask -Account 'DOMAIN\gmsa_thinclone$' -SqlInstance . -Root D:\SqlThinClone
     #>
     [CmdletBinding()]
     param(
@@ -2008,7 +2008,7 @@ function Register-SqlThinCloneStartupTask {
         [switch]$RestartSqlServer,
         [switch]$Execute
     )
-    if ($Account -notmatch '^[^\\]+\\[^\\]+\$$') { throw "Account '$Account' should be a gMSA in DOMAIN\name$ form, such as RAF\gmsa_thinclone$." }
+    if ($Account -notmatch '^[^\\]+\\[^\\]+\$$') { throw "Account '$Account' should be a gMSA in DOMAIN\name$ form, such as DOMAIN\gmsa_thinclone$." }
     if (-not (Test-Path -LiteralPath $ModulePath)) { throw "Module not found at $ModulePath." }
     $tempRoots = @([IO.Path]::GetTempPath(), $env:TEMP) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
     foreach ($t in $tempRoots) { if ($ModulePath.StartsWith($t, [StringComparison]::OrdinalIgnoreCase)) { throw "The module is in a temporary folder ($ModulePath). Install it somewhere permanent, such as C:\Program Files\WindowsPowerShell\Modules, and pass -ModulePath." } }

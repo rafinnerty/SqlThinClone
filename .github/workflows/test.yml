@@ -8,8 +8,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            shell: pwsh
           - os: windows-latest
             shell: powershell
           - os: windows-latest

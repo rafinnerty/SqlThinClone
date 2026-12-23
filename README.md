@@ -1,25 +1,10 @@
 # SqlThinClone
 
+[![PowerShell tests](https://github.com/rafinnerty/SqlThinClone/actions/workflows/test.yml/badge.svg)](https://github.com/rafinnerty/SqlThinClone/actions/workflows/test.yml)
+
 Writable copies of a SQL Server database in seconds, each taking a few megabytes instead of a full copy of the data.
 
-Ten developers who each need their own copy of a 500 GB database normally need 5 TB of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
-
-> **v0.5.0-rc.2** is for lab evaluation. Read the [RC2 release notes](RELEASE-v0.5.0-rc.2.md) before upgrading. RC1 masked images may retain original values in database metadata. Rebuild from trusted backups before distributing a masked image. This is an independent project unaffiliated with Redgate.
-
-Read the [technical adoption guide](ADOPTION.md) for the local architecture, worked examples, trade-offs and pilot checklist. The [completed qualification report](RC2-QUALIFICATION.md) covers the tested module and the final recovery checks. Shared-parent SMB cloning remains experimental.
-
-## Upgrading to v0.5
-
-Stop other writers and scheduled tasks before upgrading. Back up each catalog and the library metadata. Upgrade **all** writers and restart any running watcher with the new module before resuming operations. A v0.4 writer ignores the new locks and reservation states. Existing catalog entries without a state are treated as ready. The first successful write adds schema version 1.
-
-Use one absolute local root per host and a separate, trusted library directory. Keep the same paths when running under a scheduled account. Restrict write access to module files, catalog, task scripts and library metadata to trusted operators and the accounts that need it. The module does not harden these ACLs for you.
-
-- Executing commands serialize changes through an exclusive file handle on `.sqlthinclone.lock` in the root and, when needed, the shared library. Writers acquire the local lock first. The empty file can remain after a run. Do not delete it. A busy writer can time out after 30 seconds of retries. Long restores and publishes can delay other operations, including the watcher.
-- Catalog writes use a unique temporary file and replace the existing catalog with a backup of the previous version in `catalog.json.bak`. A malformed catalog or unknown schema stops the operation. Reconcile a backup with actual disks and markers before restoring it. It can predate a new dependency.
-- Clone creation reserves the local name and records a library marker if required before creating the child disk. The local state changes from `Reserved` to `Ready` after attachment and file checks. A shared marker records the reservation, while the local catalog holds the current state.
-- Removal checks the expected host, paths, mounted disk and SQL database files before detaching an existing database. New clones also record the expected file names. Older clones use the expected database folder. Avoid simultaneous manual SQL or disk changes. The locks coordinate cooperating module commands only.
-
-## How it works
+Ten developers who each need their own copy of a 500 GB database normally need **5 TB** of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
 ```text
             full backup
@@ -35,34 +20,11 @@ Use one absolute local root per host and a separate, trusted library directory. 
    mounted to a folder, then CREATE DATABASE ... FOR ATTACH
 ```
 
-1. **Image.** For a normal build, restore the backup into a VHDX. With `-PostRestoreScript`, restore to a private staging database and transfer its processed schema and data into fresh files as described below. Detach the database, dismount the disk and mark the image read-only.
-2. **Clone.** A *differencing* VHDX is created with the image as its parent. Windows reads unchanged blocks from the parent and writes changes to the clone's own file.
-3. **Attach.** The SQL Server service account and service SID are granted access to the clone's `.vhdx` file, the disk is mounted to a folder (no drive letter), the same identities are granted access to the database folder, and the database is attached.
-
-   The grant on the `.vhdx` file matters: a disk mounted with `Mount-DiskImage` takes its device permissions from the file's ACL. Without it, SQL Server fails with operating system error 5 (access denied) even when it has full control of the folder. The lab run found this.
-4. **Remove.** The database is detached, the disk dismounted and the clone's file deleted. The image and other clones are untouched.
-
-Ordinary images use Windows `diskpart`, the Storage cmdlets and `System.Data.SqlClient`. Scripted image builds also require [Microsoft SqlPackage](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-download) on the builder.
-
-## Safe by default
-
-Commands that provision, repair, mount and remove databases default to a dry run. Inspect the plan before adding `-Execute`. For scripted builds, the final database collation and import details depend on the live staging database.
-
-Other guards:
-- An image cannot be deleted while any clone depends on it.
-- Local VHDX removal requires a catalog entry and the expected image or clone path.
-- The image file is marked read-only once built.
-- Names are checked (a letter, then letters, digits or underscores), and all T-SQL is quoted and escaped.
-
-## Requirements
-
-- Windows Server 2016 or later, or Windows 10 or later, on the SQL Server host
-- Windows PowerShell 5.1 or PowerShell 7, run as Administrator (mounting disks needs it)
-- SQL Server 2012 or later on the same machine, and a login with `sysadmin` for image creation. See [restricted provisioning](#restricted-provisioning) for a separate clone operator. The tool reads the service account from `sys.dm_server_services`, so a gMSA or virtual account works without extra setup.
-- Free space for the original database files plus 64 MiB of image headroom, and space for clone growth. The 64 MiB minimum for starting a child is only a preflight check. Scripted builds need additional space for staging, export, import and temporary files.
-- Databases with data and log files only (no FILESTREAM or full-text catalogs yet), and images up to 2 TB
+> **v0.5.0-rc.2** is a technical preview for lab evaluation on Windows SQL Server. Read the [RC2 release notes](RELEASE-v0.5.0-rc.2.md) before upgrading. RC1 masked images may retain original values in database metadata. Rebuild from trusted backups before distributing a masked image. This is an independent project unaffiliated with Redgate.
 
 ## Quick start
+
+Run elevated Windows PowerShell on the SQL Server host. Commands that change disks or databases print a plan until you add `-Execute`.
 
 ```powershell
 Import-Module .\SqlThinClone
@@ -96,7 +58,52 @@ C:\SqlThinClone\
   mounts\dev_alice\db\  where each clone's files appear while attached
 ```
 
-To process a staging copy, supply `-PostRestoreScript .\mask.sql` (`GO` separators are supported). Scripted builds use a logical transfer. See [Masking personal data](#masking-personal-data).
+Guided walkthroughs: [`demo/Start-Demo.ps1`](demo/Start-Demo.ps1) for a local image, and [`demo/Start-CrossHostDemo.ps1`](demo/Start-CrossHostDemo.ps1) for a shared library. To process a staging copy, supply `-PostRestoreScript .\mask.sql` (`GO` separators are supported). Scripted builds use a logical transfer. See [Masking personal data](#masking-personal-data).
+
+Upgrade, lock and catalog details, plus earlier preview history, live in the [adoption guide](ADOPTION.md).
+
+## Results
+
+Lab observations from Windows Server 2022, SQL Server 2025 and Hyper-V. They do not predict disk latency, concurrency or recovery time on another host. Full method and limits: [RC2 qualification](RC2-QUALIFICATION.md).
+
+| Check | Observed result |
+|---|---|
+| Clone creation | About **1.3–7 s**. RC2 median creation was 1.34 s and 1.23 s over 25 lifecycle cycles on two hosts. A 51.53 GiB `StackOverflow2013` sample created clones in 3.09–7.01 s. |
+| Initial clone size | About **36 MiB** per child of that 51.53 GiB image. Writes stay in the child; siblings stay at the initial size until they change pages. |
+| Lifecycle | **25** create, write, read, `CHECKDB` and removal cycles per host. Parent hashes were unchanged. |
+| Abrupt guest power cut | **577/577** acknowledged transactions and payloads survived one SQL2 power cut. The last unacknowledged transaction was absent. Physical host failure was not tested. |
+| Masking | **0** residual original emails in the RC2 masked image, against **5,000** in the unmasked control. Joins still matched. A marker scan cannot certify anonymisation. |
+
+The large `StackOverflow2013` timing sample was measured before RC2 and has not been repeated on the RC2 package. Shared-parent SMB cloning remains experimental.
+
+## How it works
+
+1. **Image.** For a normal build, restore the backup into a VHDX. With `-PostRestoreScript`, restore to a private staging database and transfer its processed schema and data into fresh files as described below. Detach the database, dismount the disk and mark the image read-only.
+2. **Clone.** A *differencing* VHDX is created with the image as its parent. Windows reads unchanged blocks from the parent and writes changes to the clone's own file.
+3. **Attach.** The SQL Server service account and service SID are granted access to the clone's `.vhdx` file, the disk is mounted to a folder (no drive letter), the same identities are granted access to the database folder, and the database is attached.
+
+   The grant on the `.vhdx` file matters: a disk mounted with `Mount-DiskImage` takes its device permissions from the file's ACL. Without it, SQL Server fails with operating system error 5 (access denied) even when it has full control of the folder. The lab run found this.
+4. **Remove.** The database is detached, the disk dismounted and the clone's file deleted. The image and other clones are untouched.
+
+Ordinary images use Windows `diskpart`, the Storage cmdlets and `System.Data.SqlClient`. Scripted image builds also require [Microsoft SqlPackage](https://learn.microsoft.com/en-us/sql/tools/sqlpackage/sqlpackage-download) on the builder.
+
+## Safe by default
+
+Commands that provision, repair, mount and remove databases default to a dry run. Inspect the plan before adding `-Execute`. For scripted builds, the final database collation and import details depend on the live staging database.
+
+Other guards:
+- An image cannot be deleted while any clone depends on it.
+- Local VHDX removal requires a catalog entry and the expected image or clone path.
+- The image file is marked read-only once built.
+- Names are checked (a letter, then letters, digits or underscores), and all T-SQL is quoted and escaped.
+
+## Requirements
+
+- Windows Server 2016 or later, or Windows 10 or later, on the SQL Server host
+- Windows PowerShell 5.1 or PowerShell 7, run as Administrator (mounting disks needs it)
+- SQL Server 2012 or later on the same machine, and a login with `sysadmin` for image creation. See [restricted provisioning](#restricted-provisioning) for a separate clone operator. The tool reads the service account from `sys.dm_server_services`, so a gMSA or virtual account works without extra setup.
+- Free space for the original database files plus 64 MiB of image headroom, and space for clone growth. The 64 MiB minimum for starting a child is only a preflight check. Scripted builds need additional space for staging, export, import and temporary files.
+- Databases with data and log files only (no FILESTREAM or full-text catalogs yet), and images up to 2 TB
 
 ## Masking personal data
 
@@ -133,11 +140,11 @@ Free text is only as safe as its rule: dbatools flagged the `Notes` column becau
 
 ## Sharing images across servers
 
-An image can be published to a **library**: a folder, normally on a file share, that any SQL Server host can clone from. Each host reads unchanged pages from the shared image over the network and writes its changes to its own local differencing disk.
+An image can be published to a **library**: a folder, normally on a file share, that any SQL Server host can clone from. Each host reads unchanged pages from the shared image over the network and writes its changes to its own local differencing disk. Shared-parent cloning is experimental.
 
 ```powershell
 # On the server that built the image: copy it to the library (dry run first, as always)
-Publish-SqlThinCloneImage -Name AW -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+Publish-SqlThinCloneImage -Name AW -Root D:\SqlThinClone -Library \\files\SqlImages -Execute
 
 # On any SQL Server host: clone straight from the library
 New-SqlThinClone -Name dev_carol -ImageName AW -Library \\files\SqlImages -SqlInstance . -Execute
@@ -190,7 +197,7 @@ New-ADServiceAccount -Name gmsa_thinclone -DNSHostName "gmsa_thinclone.$((Get-AD
     -PrincipalsAllowedToRetrieveManagedPassword 'SQL1$', 'SQL2$'
 
 # On each SQL Server host, with the module installed somewhere permanent
-Register-SqlThinCloneStartupTask -Account 'RAF\gmsa_thinclone$' -SqlInstance . -Root S:\SqlThinClone -Execute
+Register-SqlThinCloneStartupTask -Account 'DOMAIN\gmsa_thinclone$' -SqlInstance . -Root D:\SqlThinClone -Execute
 ```
 
 That adds the account to the local Administrators group (needed to attach disks), gives it a SQL login with `ALTER ANY DATABASE`, `CREATE ANY DATABASE` and `VIEW SERVER STATE`, and registers two tasks: `SqlThinClone remount`, which runs `Mount-SqlThinClone` 1 minute after start-up and every 5 minutes, and `SqlThinClone watch`, which watches library shares (see below). It waits up to 10 minutes for SQL Server and for a library share. The 5-minute runs catch a start-up run whose gMSA logon failed because the domain controller wasn't reachable yet (Windows doesn't retry a failed logon), and clones of a library image whose disk dropped while the share was down. They find healthy clones and change nothing.
@@ -222,7 +229,7 @@ SqlThinClone works in three layers.
 **1. Planned work on the share's server: suspend first.** On each host with clones of the library:
 
 ```powershell
-Suspend-SqlThinClone -Root S:\SqlThinClone -Library \\files\SqlImages -Execute
+Suspend-SqlThinClone -Root D:\SqlThinClone -Library \\files\SqlImages -Execute
 ```
 
 That takes each clone's database offline cleanly, detaches its disk and records (in `<Root>\suspended`) that SqlThinClone did it. Verify suspension before restarting the file server. The remount task retries every five minutes. Check its log and database state after the share returns.
@@ -231,114 +238,12 @@ That takes each clone's database offline cleanly, detaches its disk and records 
 
 **3. The safety net.** If, after a clone's disk is back in place, SQL Server refuses to take an `ONLINE` database offline and online, the run records it in `<Root>\restart-needed\<clone>.txt` and fails, saying SQL Server needs restarting, on every run until SQL Server has restarted; the record then clears itself. Register the task with `-RestartSqlServer` to have it restart the service (and SQL Agent) itself. That disconnects every database on the instance, so use it only on a server that is there for clones.
 
-## Lab test
-
-Run this on a Windows SQL Server VM before trusting the tool with anything real. Use a sample database such as AdventureWorks, never production data.
-
-- [x] Dry run of `New-SqlThinCloneImage`: the plan reads correctly and nothing is created under `C:\SqlThinClone`
-- [x] Build the image; record how long the restore takes and the size of `AW.vhdx`
-- [x] Record the image's hash: `Get-FileHash C:\SqlThinClone\images\AW.vhdx`
-- [x] Create two clones; time each one and record the size of each clone file
-- [x] Both clones attached at once, so the disk-signature collision handling works
-- [x] Update a table in `dev_alice`; the same rows in `dev_bob` are unchanged
-- [x] The image hash is unchanged after writing to the clones
-- [x] `Remove-SqlThinCloneImage` refuses while the clones exist
-- [x] Remove both clones, then the image; nothing is left mounted (`Get-Disk`) and no folders are left under `mounts`
-- [x] Restart the server with a clone attached, then check the disk remounts and the database comes back online
-- [x] Cut the power mid-write; every acknowledged write is still there afterwards
-
-## Lab results
-
-### v0.5.0-rc.1 qualification, 22 December 2026
-
-On Windows Server 2022 and SQL Server 2025 build 17.0.1165.4, a managed account without SQL sysadmin created a clone on SQL2 from a fresh SQL1 image built with `-CloneOperator`. The account had local administrator rights. Attempts to write the shared parent and manifest were denied. A separate read-only lock test failed before catalog reservation.
-
-During a 40-second interruption of SQL2 SMB traffic to SQL1, the watcher took the clone offline. The first scheduled recovery reported SQL error 823 and left the clone in `RECOVERY_PENDING`. The next scheduled attempt resumed it about nine minutes after connectivity returned. No one started recovery manually and SQL Server did not restart.
-
-All 206 acknowledged transactions matched the independent client journal, including their payloads. Transaction 207 had no acknowledgement and was absent. A new write, checkpoint, readback and full `DBCC CHECKDB` passed. Treat error 823 as a storage incident and investigate it even if recovery succeeds. One run gives no guarantee for other outages.
-
-The 126 self-tests and 28 reliability checks passed on both Windows PowerShell 5.1 and Linux PowerShell.
-
-### v0.5 preview qualification, 22 December 2026
-
-Both Windows Server 2022 lab hosts ran SQL Server 2025 build 17.0.1165.4. Separate TCP queries between hosts confirmed Kerberos in both directions. The local and SMB lab tests each created two writable clones, verified isolation and parent protection, ran `DBCC CHECKDB` on both and removed them. The 126 self-tests and 26 reliability checks passed on Linux PowerShell.
-
-Two hosts then started creating a clone with the same name against one shared image about 13 ms apart. Each retained its own marker and data. Holding SQL1's marker open forced removal to fail after disk deletion. The catalog retained `Removing`. Retrying cleared SQL1's entry without disrupting SQL2. After SQL2 rebooted, the v0.5 startup task running under a managed service account automatically recovered its clone from `RECOVERY_PENDING`. Its test row and `CHECKDB` passed.
-
-**An unexpected SMB outage interrupted an active write.** During a controlled interruption of SQL2's SMB traffic to SQL1, the watcher detected two missed checks. SQL Server reported an unavailable transaction log, the writer lost its session and Windows logged a delayed-write error. The watcher took the clone offline. After connectivity returned, the operator triggered the remount task. The clone resumed without restarting SQL Server, its existing row survived and `CHECKDB` passed. This test did not establish whether every in-flight write survived. For planned outages use [suspension](#when-the-library-share-goes-away) first.
-
-After cleanup the shared parent SHA-256 matched the original and no clone markers remained. The test used elevated credentials for provisioning. The remount and watcher results cover the managed account only.
-
-#### StackOverflow2013 timing sample
-
-One SQL2 lab run used a 51.53 GiB database and the same compressed, checksummed backup on local storage for both paths. A conventional restore with checksum verification took 390.6 s. Building a reusable image took 241.4 s and produced a 50.25 GiB parent. The three writable clones were created sequentially and kept online together.
-
-| Operation | Creation time | Initial child VHDX | After writes to clone 1 |
-|---|---:|---:|---:|
-| Clone 1 | 7.01 s | 36 MiB | 196 MiB |
-| Clone 2 | 3.62 s | 36 MiB | 36 MiB |
-| Clone 3 | 3.09 s | 36 MiB | 36 MiB |
-
-The write test inserted 8,192 rows with an 8,000-byte character column into a new table on clone 1 and issued a checkpoint. All 8,192 rows were present and a full `DBCC CHECKDB` passed on clone 1. The table was absent from both siblings. Sizes are guest-visible VHDX file lengths. They exclude the parent, backup, VM snapshots and host filesystem overhead.
-
-A bounded aggregate over Posts returned the same count and score sum on all four databases. The median of five repeats after the first query was 80 ms on the conventional restore and 69, 65 and 78 ms on the clones. These are single-run lab observations with uncontrolled caches and different restore paths. They do not establish a general query speed advantage.
-
-### v0.5 reliability preview, 21 December 2026
-
-On SQL1 (SQL Server build 17.0.1165.4), the live test restored a CloneTest backup to a new image, attached two writable VHDX clones and confirmed both reached `Ready`. The parent removal preview refused deletion. A probe table created in one clone was absent from the other. Both clones passed `DBCC CHECKDB`. Removal left the test catalog empty.
-
-A separate test published a fresh image into a library folder on SQL1. With a real VHDX attached, the test forced the orphaned-user check to throw. The clone remained `Reserved`, its marker blocked parent removal, and `Repair-SqlThinClone` promoted it to `Ready`. The recovered database passed `DBCC CHECKDB`. Removing it cleared both the marker and the local clone entry. This run accessed the library through a local path.
-
-On SQL2, Windows PowerShell passed all 126 self-tests and 26 reliability checks. Those suites simulate SQL and disk operations. In a separate live test, SQL2 (SQL Server build 17.0.1000.7) attached two writable clones of the same image on SQL1 over SMB. The parent deletion guard, isolation probe and DBCC CHECKDB passed. Removing both clones left the local test catalog empty and no shared markers. The local Windows administrator initially lacked access to the SQL1 share. The successful run used an elevated domain account with share access and SQL sysadmin rights.
-
-After SQL2 removed the clones, SQL1 verified that the published parent image had the same SHA-256 digest as before testing (`1CF9B481415D635748D7F8AED0CCED6F238EBF12E7168CAE058CA693C3AA310A`). SQL1 then removed the disposable library image, its manifest and empty marker folder, and the local test image and catalog entry. Test logs and working directories were retained.
-
-### Earlier releases
-
-December 2026, on a VirtualBox VM: SQL Server 2025 CU11 on Windows Server 2022, 10 vCPU and 10 GB RAM, data on a dynamically allocated virtual disk. The engine runs as a gMSA.
-
-| | AdventureWorks2022 | StackOverflow2013 |
-|---|---|---|
-| Backup | 200 MB | 13.9 GB (compressed, copy-only) |
-| Build the image (restore into a new VHDX) | 15 s | 735 s |
-| Image file | 420 MB | 51,460 MB |
-| Create a clone | 3.1 s and 2.5 s | 10.3 s and 3.6 s |
-| Clone file after attach | 36 MB each | 36 MB each |
-| Remove a clone | about 4.5 s | 6.6 s and 4.6 s |
-
-Clone time does not grow with the size of the database: a clone is a new differencing disk, a mount and an attach.
-
-A clone of the 50 GB database holds 106.5 million rows, and `DBCC CHECKDB` on it came back clean in 307 s.
-
-**Across servers:** an AdventureWorks image published to a share on sql1 (8 s, 420 MB) was cloned on sql1 in 5.7 s and on sql2 in 42.7 s, each clone 36 MB. A write in sql1's clone did not appear in sql2's, `DBCC CHECKDB` on sql2's clone (reading the image over the network) was clean, the library listed both hosts' clones, deleting the image was refused until both were removed, and the image's hash was unchanged. Why the first clone on sql2 took longer than on sql1 has not been investigated yet.
-
-**Masking** (run later on a rebuilt lab: SQL Server 2025 with the December 2026 security update, build 17.0.1165.4, not CU11)**:** a test database of 20,000 fake people (names, emails, phones, NI numbers, addresses, card numbers, plus NI numbers, emails and names hidden in columns called `Ref2`, `Col7` and `Notes`). dbatools' scan found all 13 personal-data columns, including the hidden ones, plus one false alarm (`Product.ProductId`). Its generated config proposed masking every column, keys included. With a reviewed config, dbatools masked about 14,000 rows in 25 minutes before the run was stopped; the generated T-SQL script masked all 50,000 rows, rebuilt the tables and emptied the log in 6.3 s. Afterwards: no masked value equal to its original except one phone number that was already in the 07700 900xxx range; all NI numbers, phone numbers and card numbers (Luhn) valid in shape; no orphaned rows; emails shared between tables still matched (10,002 before and after); `DBCC CHECKDB` clean. A byte search for 25 sample originals found all 25 in the unmasked image file and none in the masked image file. A script listing a primary-key column was refused before changing anything.
-
-**Restarts** (v0.4, same rebuilt lab): two clones on sql1 and a clone of the library image on sql2, each with a probe row, and the start-up task registered on both as a gMSA. Each case was checked with the remount log, the database state, the probe rows and `DBCC CHECKDB`.
-
-| Case | Result |
-|---|---|
-| Restart sql1 | Both clones `RECOVERY_PENDING` to `ONLINE` 1 minute after start-up (the task waited for SQL Server); probe rows intact; CHECKDB clean |
-| Restart sql2 | Library clone remounted the same way |
-| sql1 (the library) restarting under sql2's clone, no watcher, five times | Windows dropped the clone's disk each time. Four times the remount task reattached it and cycled the database with nothing else restarted. Once SQL Server kept the dead files open and reads failed with "device not ready" until the SQL Server service was restarted; CHECKDB clean afterwards. The failed reads were not recorded in `msdb.dbo.suspect_pages`, so that can't serve as a health check |
-| Restart-needed handling | flagged clone failed every run with the message; with `-RestartSqlServer` the run restarted SQL Server and the clone came back; a flag older than SQL Server's last start cleared itself |
-| `Suspend-SqlThinClone`, then restarting sql1 | database offline and disk detached; a remount run during the outage left it alone (2.9 s, no hang on the dead share); the 5-minute run resumed it once the share was back; CHECKDB clean |
-| Watcher, sql1 restarted twice while sql2 read the clone | share missed about 18 s after the restart began; clone offline 12–14 s later; no read failed; resumed by the 5-minute run; CHECKDB clean |
-| Watcher, sql1 powered off while sql2 read the clone | share missed after 11 s; taking the clone offline took 56 s, waiting for reads stuck on the dead share; no read failed; resumed after sql1 came back |
-| A clone taken `OFFLINE` on purpose, through two restarts | disk remounted, database left `OFFLINE` |
-| The 5-minute timer | fired every 5 minutes, across restarts; only runs that changed something kept a log |
-| Power cut on sql1 while inserting into a clone | 4,760 inserts acknowledged before the cut, all 4,760 present afterwards; CHECKDB clean |
-
-The first runs found bugs that are now fixed: the task started 10 seconds after boot, before the gMSA could log on, so it never ran; after the power cut `Mount-DiskImage` said "Access is denied" until diskpart replayed the disk's log; and a start-up trigger's repeats only begin after the next restart, so the 5-minute runs are a timer of their own.
-
-Every check in the list above passed for both databases. Both clones of a database were attached at once (Windows gave the second disk a new signature), a table created in one clone did not appear in the other, and the image's hash was the same before and after. Hashing the 51 GB image with `Get-FileHash` took about two hours on this VM, so it is a lab check, not something to run routinely.
-
 ## Recovering from a failed run
 
 A plan stops on a PowerShell error and reports the failed step. Completed external changes can survive a failure. Start by checking the local catalog on the affected host.
 
 ```powershell
-Get-SqlThinClone -Root S:\SqlThinClone | Format-Table Kind, Name, State, Path
+Get-SqlThinClone -Root D:\SqlThinClone | Format-Table Kind, Name, State, Path
 ```
 
 | Local clone state | What to do |
@@ -348,13 +253,15 @@ Get-SqlThinClone -Root S:\SqlThinClone | Format-Table Kind, Name, State, Path
 | Removing | Resolve the reported error, then retry `Remove-SqlThinClone`. It tolerates an already detached database or an already deleted disk. |
 
 ```powershell
-Repair-SqlThinClone -Root S:\SqlThinClone -Name dev_alice
-Repair-SqlThinClone -Root S:\SqlThinClone -Name dev_alice -Execute
+Repair-SqlThinClone -Root D:\SqlThinClone -Name dev_alice
+Repair-SqlThinClone -Root D:\SqlThinClone -Name dev_alice -Execute
 ```
 
 To discard a partial clone, preview `Remove-SqlThinClone` and add `-Execute` only if its changes can be lost. Both incomplete states keep the parent protected and are skipped by automatic remount and suspension. If the mount cannot be verified or the name now belongs to a different database, stop and resolve the mismatch manually.
 
 For a failed **image build**, verify ownership of any staging or image database and detach it before dismounting its disk. Inspect the staging folder, backup and VHDX before clearing incomplete artifacts. A failed publish can leave a library VHDX without a manifest. Verify there are no dependants before manual cleanup. Automatic rollback of image builds and publishes is outside this release.
+
+Locking, catalog backups and v0.5 upgrade steps are in the [adoption guide](ADOPTION.md#upgrading-to-v05).
 
 ## Not yet built
 
@@ -365,7 +272,7 @@ These are what a product such as Redgate SQL Clone adds on top of the core techn
 - **Masking beyond the supported rules**, and a check that re-scans a masked image to prove no personal data is left.
 - **Self-service:** owners, expiry dates, quotas, a web UI or API.
 - **TDE-encrypted databases** (certificates must exist on each instance), FILESTREAM and full-text.
-- **Linux and containers,** where LVM or ZFS snapshots would replace VHDX.
+- **Linux SQL Server hosts and containers,** which this Windows VHDX design does not cover.
 
 ## Tests
 
@@ -375,40 +282,50 @@ For an elevated, disposable Windows lab the following regression uses a **synthe
 .\tests\Invoke-MaskingRegression.ps1 -BaseFolder T:\PrivateFixture -SqlPackagePath "C:\Program Files\SqlPackage\SqlPackage.exe" -Execute
 ```
 
-Offline tests:
+Offline tests on Windows:
 
 ```powershell
 pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 pwsh -NoProfile -File .\tests\Invoke-ReliabilityTest.ps1
 ```
 
-The self-tests need no SQL Server, no Windows and no extra modules. They cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, and the guarantee that a dry run changes nothing.
+The self-tests cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, and the guarantee that a dry run changes nothing.
 
-The reliability suite runs two PowerShell processes against a temporary catalog. It uses test doubles for SQL Server and disk commands, including a failed post-attach check and a failed disk deletion. GitHub Actions runs both suites on Linux and Windows PowerShell 7 and Windows PowerShell 5.1.
+The reliability suite runs two PowerShell processes against a temporary catalog. It uses test doubles for SQL Server and disk commands, including a failed post-attach check and a failed disk deletion. GitHub Actions runs both suites on Windows with Windows PowerShell 5.1 and PowerShell 7.
 
 ### Live Windows lab
 
 Use an elevated shell on an isolated SQL host. The following examples require a local full backup readable by SQL Server on the first host and an existing published test image on the second. Replace the paths with your lab values. Omit `-Execute` to preview the generated names.
 
 ```powershell
-# SQL1
-.\tests\Invoke-LabTest.ps1 -BackupPath D:\Backups\AdventureWorks2022.bak -BaseFolder S:\TC05Tests -Execute
-# SQL2
-.\tests\Invoke-LabTest.ps1 -Library \\SQL1\SqlImages -ImageName AW -BaseFolder S:\TC05Tests -Execute
+# Publisher host
+.\tests\Invoke-LabTest.ps1 -BackupPath D:\Backups\AdventureWorks2022.bak -BaseFolder D:\SqlThinCloneTests -Execute
+# Second SQL host
+.\tests\Invoke-LabTest.ps1 -Library \\SQL1\SqlImages -ImageName AW -BaseFolder D:\SqlThinCloneTests -Execute
 ```
 
 Each invocation uses a unique root and creates two clones. It checks the parent deletion guard in dry-run mode, writes a probe table in just one clone, checks isolation and runs `DBCC CHECKDB` on both clones. A successful run removes the test clones and any locally built image, retaining the test directory and catalog for inspection. A failure leaves artifacts for diagnosis. The script never deletes the supplied shared image.
-
 
 ### Numbered writes during an outage
 
 Use a disposable clone on an isolated lab host with the watcher and remount tasks running. Check that delayed durability is not forced. Choose a new journal path on independent local storage. The writer creates `dbo.TcOutageProbe` and stops at the first SQL exception. It leaves the table and journal for inspection.
 
 ```powershell
-.\tests\Invoke-OutageProbe.ps1 -Mode Write -Database LabClone -Journal C:\Lab\run1.txt
+.\tests\Invoke-OutageProbe.ps1 -Mode Write -Database LabClone -Journal D:\Lab\run1.txt
 # In a separate session, interrupt only the test SMB connection while writes are in progress.
 # Restore connectivity and wait for the scheduled task to recover the database.
-.\tests\Invoke-OutageProbe.ps1 -Mode Reconcile -Database LabClone -Journal C:\Lab\run1.txt
+.\tests\Invoke-OutageProbe.ps1 -Mode Reconcile -Database LabClone -Journal D:\Lab\run1.txt
 ```
 
 The client flushes a record before each attempt and after SQL acknowledges commit. Reconciliation checks the run ID, consecutive transaction numbers and payloads. An unacknowledged final attempt can be present or absent. Investigate its outcome before retrying. Check the watcher and remount logs separately and run a full `DBCC CHECKDB`. The probe itself never changes connectivity or starts a task.
+
+## Further reading
+
+- [Adoption guide](ADOPTION.md) — upgrade, locks, catalog recovery, pilot checklist and earlier lab history
+- [RC2 qualification](RC2-QUALIFICATION.md) — tested module, masking scan, lifecycle cycles and power-cut recovery
+- [RC2 release notes](RELEASE-v0.5.0-rc.2.md) and [RC1 release notes](RELEASE-v0.5.0-rc.1.md)
+- [MIT licence](LICENSE)
+
+## Licence
+
+SqlThinClone is released under the [MIT License](LICENSE). Copyright (c) 2026 Richard Armstrong-Finnerty.
