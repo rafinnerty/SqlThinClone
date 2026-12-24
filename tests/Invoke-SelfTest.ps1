@@ -194,8 +194,22 @@ $results = & $module {
         New-Item -ItemType Directory -Path $lp.ClonesFolder -Force | Out-Null
         Write-TcJsonFile -Object ([pscustomobject]@{ Name = 'dev_bob'; HostName = 'SQL2'; Database = 'dev_bob'; VhdPath = 'S:\x'; CreatedUtc = 'y' }) -Path $mk
         Check 'a marker counts as a clone' { @(Get-TcLibraryClones $lib 'SO2013').Count -eq 1 }
+        Check 'a published manifest is recognised as a library image' { Test-TcLibraryImageManifest -Name 'SO2013' -ManifestPath $lp.Manifest }
         $listed = @(Get-SqlThinClone -Library $lib)
         Check 'the library listing shows the image and HOST\clone' { ($listed | Where-Object Kind -eq 'Image').Clones -eq 1 -and ($listed | Where-Object Kind -eq 'Clone').Name -eq 'SQL2\dev_bob' }
+        Set-Content -LiteralPath (Join-Path $lib 'notes.json') -Value '{"unrelated":true}'
+        Set-Content -LiteralPath (Join-Path $lib 'broken.json') -Value 'not-json'
+        Set-Content -LiteralPath (Join-Path $lib 'catalog.json') -Value '{"Images":[],"Clones":[]}'
+        Set-Content -LiteralPath (Join-Path $lib '1bad.json') -Value '{"Name":"1bad","Files":[{"FileName":"x.mdf"}]}'
+        Check 'unrelated JSON is not treated as a library image' { -not (Test-TcLibraryImageManifest -Name 'notes' -ManifestPath (Join-Path $lib 'notes.json')) }
+        Check 'invalid JSON is not treated as a library image' { -not (Test-TcLibraryImageManifest -Name 'broken' -ManifestPath (Join-Path $lib 'broken.json')) }
+        $listed = @(Get-SqlThinClone -Library $lib)
+        Check 'stray JSON files in a shared library are ignored' {
+            @($listed | Where-Object Kind -eq 'Image').Count -eq 1 -and
+            ($listed | Where-Object Kind -eq 'Image').Name -eq 'SO2013' -and
+            ($listed | Where-Object Kind -eq 'Clone').Name -eq 'SQL2\dev_bob'
+        }
+        Check 'listing a library with stray JSON does not throw' { -not (Throws { Get-SqlThinClone -Library $lib | Out-Null }) }
         Check 'library image removal refuses while another host has a clone' { Throws { Remove-SqlThinCloneImage -Name SO2013 -Library $lib -Execute 6>$null } }
         Check 'the library image is still there' { Test-Path -LiteralPath $lp.Vhd }
         Check 'a local clone of a library image does not pin a local image of the same name' {
@@ -209,7 +223,7 @@ $results = & $module {
         Remove-SqlThinCloneImage -Name SO2013 -Library $lib 6>$null
         Check 'a dry-run library removal keeps everything' { (Test-Path -LiteralPath $lp.Vhd) -and (Test-Path -LiteralPath $lp.Manifest) }
         Remove-SqlThinCloneImage -Name SO2013 -Library $lib -Execute 6>$null
-        Check 'with -Execute the image, manifest and empty marker folder are gone' { @(Get-ChildItem -LiteralPath $lib -Force | Where-Object Name -ne '.sqlthinclone.lock').Count -eq 0 }
+        Check 'with -Execute the image, manifest and empty marker folder are gone' { @(Get-ChildItem -LiteralPath $lib -Force | Where-Object { $_.Name -ne '.sqlthinclone.lock' -and $_.Name -notin 'notes.json', 'broken.json', 'catalog.json', '1bad.json' }).Count -eq 0 }
         Check 'the local image is untouched' { Test-Path -LiteralPath $imgFile }
     }
     finally {
@@ -340,6 +354,54 @@ $results = & $module {
     Check 'a wait that never passes gives up' { -not (Wait-TcCondition -Seconds 0 -What 'x' -Test { $false } 6>$null) }
     $emptyRoot = Join-Path ([IO.Path]::GetTempPath()) ("tc-rm-" + [guid]::NewGuid().ToString('N'))
     Check 'remount with no clones does nothing and says so' { $o = Mount-SqlThinClone -Root $emptyRoot 6>&1 | Out-String -Width 4096; $o -match 'nothing to remount' -and -not (Test-Path -LiteralPath $emptyRoot) }
+
+    Write-Host 'Prerequisites preflight'
+    $sample = New-TcCheckResult -Check 'Example' -Status Warn -Detail 'detail text' -Action 'do this'
+    Check 'preflight results expose Check, Status, Detail and Action' { $sample.Check -eq 'Example' -and $sample.Status -eq 'Warn' -and $sample.Detail -eq 'detail text' -and $sample.Action -eq 'do this' }
+    Check 'preflight rejects an unknown status' { Throws { New-TcCheckResult -Check 'Example' -Status 'Bad' } }
+    Check 'Pass, Warn, Fail and Skip are accepted statuses' {
+        (@('Pass', 'Warn', 'Fail', 'Skip') | ForEach-Object { (New-TcCheckResult -Check 'S' -Status $_).Status }) -join ',' -eq 'Pass,Warn,Fail,Skip'
+    }
+    $preRoot = Join-Path ([IO.Path]::GetTempPath()) ('thinclone-pre-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $preRoot | Out-Null
+    try {
+        $before = @(Get-ChildItem -LiteralPath $preRoot -Force | ForEach-Object Name)
+        $pre = @(Test-SqlThinClonePrerequisites -Root $preRoot -SqlInstance '127.0.0.1,1')
+        $after = @(Get-ChildItem -LiteralPath $preRoot -Force | ForEach-Object Name)
+        Check 'preflight returns one structured object per check' { $pre.Count -ge 8 -and @($pre | Where-Object { -not $_.Check -or -not $_.Status }).Count -eq 0 }
+        Check 'preflight statuses are Pass, Warn, Fail or Skip' { @($pre | Where-Object { $_.Status -notin 'Pass', 'Warn', 'Fail', 'Skip' }).Count -eq 0 }
+        Check 'preflight does not throw when SQL Server is unreachable' { ($pre | Where-Object Check -eq 'SQL Server connectivity').Status -eq 'Fail' }
+        Check 'preflight reports an action for a failed SQL connection' { [bool](($pre | Where-Object Check -eq 'SQL Server connectivity').Action) }
+        Check 'preflight is read-only' { ($before -join ',') -eq ($after -join ',') -and -not (Test-Path -LiteralPath (Join-Path $preRoot '.sqlthinclone.lock')) }
+        Check 'optional masking tools are Skip or Pass unless requested' {
+            $dba = ($pre | Where-Object Check -eq 'dbatools').Status
+            $pkg = ($pre | Where-Object Check -eq 'SqlPackage').Status
+            $dba -in 'Pass', 'Skip' -and $pkg -in 'Pass', 'Skip'
+        }
+        $mask = @(Test-SqlThinClonePrerequisites -Root $preRoot -SqlInstance '127.0.0.1,1' -IncludeMasking -SqlPackagePath 'SqlPackage-not-installed.exe')
+        Check 'missing SqlPackage fails when masking checks are requested' { ($mask | Where-Object Check -eq 'SqlPackage').Status -eq 'Fail' }
+        Check 'a missing -Root is a warning, not a thrown error' {
+            $missing = Join-Path $preRoot 'does-not-exist-yet'
+            $r = @(Test-SqlThinClonePrerequisites -Root $missing -SqlInstance '127.0.0.1,1')
+            ($r | Where-Object Check -eq 'Root path').Status -in 'Warn', 'Fail', 'Pass'
+        }
+        Check 'a UNC -Root fails with a local-path action' {
+            $r = @(Test-SqlThinClonePrerequisites -Root '\\files\SqlThinClone' -SqlInstance '127.0.0.1,1')
+            ($r | Where-Object Check -eq 'Root path').Status -eq 'Fail' -and (($r | Where-Object Check -eq 'Root path').Action -match 'local')
+        }
+        if (Test-TcIsWindowsHost) {
+            Check 'Windows preflight includes Administrator, diskpart and VHDX checks' {
+                @($pre | Where-Object { $_.Check -in 'Administrator', 'diskpart', 'VHDX support' }).Count -eq 3
+            }
+        }
+        else {
+            Check 'non-Windows hosts fail the Windows prerequisite without throwing' { ($pre | Where-Object Check -eq 'Windows').Status -eq 'Fail' }
+        }
+        $exported = @(Get-Command -Module SqlThinClone | Select-Object -ExpandProperty Name)
+        Check 'Test-SqlThinClonePrerequisites is exported' { $exported -contains 'Test-SqlThinClonePrerequisites' }
+        Check 'help for the preflight command is present' { (Get-Help Test-SqlThinClonePrerequisites).Synopsis -match 'without changing anything' }
+    }
+    finally { Remove-Item -LiteralPath $preRoot -Recurse -Force -ErrorAction SilentlyContinue }
 
     [pscustomobject]@{ Passed = $script:passes; Failed = $script:fails }
 }

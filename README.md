@@ -29,6 +29,10 @@ Run elevated Windows PowerShell on the SQL Server host. Commands that change dis
 ```powershell
 Import-Module .\SqlThinClone
 
+# Check this host before the first -Execute. Read-only; prints Pass/Warn/Fail.
+Test-SqlThinClonePrerequisites -Root D:\SqlThinClone -SqlInstance . |
+    Format-Table Check, Status, Detail, Action
+
 # 1. Review the plan for building an image. Nothing changes.
 New-SqlThinCloneImage -Name AW -SqlInstance . -BackupPath D:\Backups\AdventureWorks2022.bak
 
@@ -102,6 +106,7 @@ Other guards:
 - Windows Server 2016 or later, or Windows 10 or later, on the SQL Server host
 - Windows PowerShell 5.1 or PowerShell 7, run as Administrator (mounting disks needs it)
 - SQL Server 2012 or later on the same machine, and a login with `sysadmin` for image creation. See [restricted provisioning](#restricted-provisioning) for a separate clone operator. The tool reads the service account from `sys.dm_server_services`, so a gMSA or virtual account works without extra setup.
+- `-Root` on a local NTFS volume. The SQL Server service account needs Modify on that folder; the module grants clone files and mount folders, and does not change root ACLs. Run `Test-SqlThinClonePrerequisites` to check elevation, `diskpart`, VHDX support, paths, free space and SQL connectivity before `-Execute`.
 - Free space for the original database files plus 64 MiB of image headroom, and space for clone growth. The 64 MiB minimum for starting a child is only a preflight check. Scripted builds need additional space for staging, export, import and temporary files.
 - Databases with data and log files only (no FILESTREAM or full-text catalogs yet), and images up to 2 TB
 
@@ -289,7 +294,7 @@ pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 pwsh -NoProfile -File .\tests\Invoke-ReliabilityTest.ps1
 ```
 
-The self-tests cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, and the guarantee that a dry run changes nothing.
+The self-tests cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, `Test-SqlThinClonePrerequisites`, stray library JSON files, and the guarantee that a dry run changes nothing.
 
 The reliability suite runs two PowerShell processes against a temporary catalog. It uses test doubles for SQL Server and disk commands, including a failed post-attach check and a failed disk deletion. GitHub Actions runs both suites on Windows with Windows PowerShell 5.1 and PowerShell 7.
 
