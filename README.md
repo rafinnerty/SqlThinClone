@@ -6,6 +6,10 @@ Writable copies of a SQL Server database in seconds, each taking a few megabytes
 
 Ten developers who each need their own copy of a 500 GB database normally need **5 TB** of disk and hours of restores. With thin clones they share one read-only 500 GB image, and each clone stores only the pages it changes.
 
+![SqlThinClone demo: creating two writable SQL Server thin clones in seconds, using 36 MB each against a 2 GB base image](docs/demo.gif)
+
+*Demo: host preflight, a dry-run clone plan, then two writable clones created in seconds.*
+
 ```text
             full backup
                  │  RESTORE (once)
