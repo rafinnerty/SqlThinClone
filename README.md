@@ -298,7 +298,7 @@ pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
 pwsh -NoProfile -File .\tests\Invoke-ReliabilityTest.ps1
 ```
 
-The self-tests cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, `Test-SqlThinClonePrerequisites`, stray library JSON files, and the guarantee that a dry run changes nothing.
+The self-tests cover naming and quoting, the file layout taken from `RESTORE FILELISTONLY`, the generated T-SQL and `diskpart` text, the catalog, the delete guards (run against dummy files), the masking script generator, the choice of clones to remount and what is done to each, `Test-SqlThinClonePrerequisites`, stray library JSON files, the module manifest, and the guarantee that a dry run changes nothing.
 
 The reliability suite runs two PowerShell processes against a temporary catalog. It uses test doubles for SQL Server and disk commands, including a failed post-attach check and a failed disk deletion. GitHub Actions runs both suites on Windows with Windows PowerShell 5.1 and PowerShell 7.
 

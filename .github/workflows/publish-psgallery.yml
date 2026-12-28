@@ -1,0 +1,49 @@
+name: Publish to PowerShell Gallery
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
+      - name: Validate module manifest
+        run: |
+          $manifestPath = './SqlThinClone/SqlThinClone.psd1'
+          $manifest = Test-ModuleManifest -Path $manifestPath
+          if (-not $manifest) { throw "Test-ModuleManifest failed for $manifestPath" }
+          Write-Host ("Validated {0} {1}" -f $manifest.Name, $manifest.Version)
+      - name: Verify release tag matches ModuleVersion
+        if: github.event_name == 'release'
+        run: |
+          $manifest = Test-ModuleManifest -Path './SqlThinClone/SqlThinClone.psd1'
+          $tag = '${{ github.event.release.tag_name }}'
+          $tagVersion = $tag -replace '^v', ''
+          $moduleVersion = $manifest.Version.ToString()
+          if ($tagVersion -ne $moduleVersion) {
+            throw "Release tag '$tag' does not match ModuleVersion '$moduleVersion'."
+          }
+          Write-Host "Release tag $tag matches ModuleVersion $moduleVersion"
+      - run: ./tests/Invoke-SelfTest.ps1
+      - run: ./tests/Invoke-ReliabilityTest.ps1
+      - name: Verify PSGALLERY_API_KEY
+        env:
+          PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PSGALLERY_API_KEY)) {
+            throw 'PSGALLERY_API_KEY is not configured. Add the PSGALLERY_API_KEY secret in the GitHub repository settings (Settings -> Secrets and variables -> Actions), then re-run this workflow.'
+          }
+          Write-Host 'PSGALLERY_API_KEY is configured.'
+      - name: Publish to PowerShell Gallery
+        env:
+          PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+        run: Publish-Module -Path ./SqlThinClone -NuGetApiKey $env:PSGALLERY_API_KEY -Repository PSGallery
