@@ -1,6 +1,7 @@
 <#
     Self-tests for the parts of SqlThinClone that need no SQL Server and no Windows disks:
-    naming, quoting, file layout, T-SQL and diskpart text, the catalog, and the dry-run guarantee.
+    naming, quoting, file layout, T-SQL and diskpart text, the catalog, the module manifest,
+    and the dry-run guarantee.
     Runs on Windows PowerShell 5.1 or PowerShell 7 on any OS, with no extra modules.
 
         pwsh -NoProfile -File .\tests\Invoke-SelfTest.ps1
@@ -20,6 +21,38 @@ $results = & $module {
         catch { $script:fails++; Write-Host "  FAIL  $Name ($($_.Exception.Message))" -ForegroundColor Red }
     }
     function Throws([scriptblock]$Block) { try { & $Block; $false } catch { $true } }
+
+    Write-Host 'Module manifest'
+    $manifestPath = Join-Path $PSScriptRoot '..\SqlThinClone\SqlThinClone.psd1'
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        $manifestPath = Join-Path $ExecutionContext.SessionState.Module.ModuleBase 'SqlThinClone.psd1'
+    }
+    $manifest = Test-ModuleManifest -Path $manifestPath
+    $psData = $manifest.PrivateData.PSData
+    $expectedFunctions = @(
+        'Repair-SqlThinClone', 'New-SqlThinCloneImage', 'New-SqlThinClone', 'Get-SqlThinClone',
+        'Remove-SqlThinClone', 'Remove-SqlThinCloneImage', 'Publish-SqlThinCloneImage',
+        'New-SqlThinCloneMaskScript', 'Mount-SqlThinClone', 'Register-SqlThinCloneStartupTask',
+        'Suspend-SqlThinClone', 'Watch-SqlThinCloneLibrary', 'Test-SqlThinClonePrerequisites'
+    )
+    Check 'Test-ModuleManifest accepts the module manifest' { $manifest.Name -eq 'SqlThinClone' -and $manifest.RootModule -eq 'SqlThinClone.psm1' }
+    Check 'ModuleVersion is a stable release version' { $manifest.Version.ToString() -match '^\d+\.\d+\.\d+$' }
+    Check 'the manifest is not marked as a prerelease' {
+        -not $psData.ContainsKey('Prerelease') -or [string]::IsNullOrWhiteSpace([string]$psData['Prerelease'])
+    }
+    Check 'Author matches the licence holder' { $manifest.Author -eq 'Richard Armstrong-Finnerty' }
+    Check 'Description is present' { -not [string]::IsNullOrWhiteSpace($manifest.Description) }
+    Check 'PowerShellVersion is 5.1' { $manifest.PowerShellVersion.ToString() -eq '5.1' }
+    Check 'CompatiblePSEditions includes Desktop and Core' {
+        (@($manifest.CompatiblePSEditions) -contains 'Desktop') -and (@($manifest.CompatiblePSEditions) -contains 'Core')
+    }
+    Check 'ProjectUri points at the GitHub repository' { [string]$psData.ProjectUri -eq 'https://github.com/rafinnerty/SqlThinClone' }
+    Check 'LicenseUri points at the MIT licence on main' { [string]$psData.LicenseUri -eq 'https://github.com/rafinnerty/SqlThinClone/blob/main/LICENSE' }
+    Check 'Gallery tags include SQLServer' { @($psData.Tags) -contains 'SQLServer' -and @($psData.Tags).Count -ge 1 }
+    Check 'FunctionsToExport lists every public command' {
+        $exported = @($manifest.ExportedFunctions.Keys)
+        (@($expectedFunctions | Where-Object { $exported -notcontains $_ }).Count -eq 0) -and ($exported.Count -eq $expectedFunctions.Count)
+    }
 
     Write-Host 'Names and quoting'
     Check 'accepts dev_alice' { Test-TcName 'dev_alice' }

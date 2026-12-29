@@ -13,9 +13,9 @@
     AliasesToExport      = @()
     PrivateData          = @{
         PSData = @{
-            Prerelease = 'rc.2'
             Tags       = @('SQLServer', 'DBA', 'Clone', 'VHDX', 'DevOps', 'TestData')
             ProjectUri = 'https://github.com/rafinnerty/SqlThinClone'
+            LicenseUri = 'https://github.com/rafinnerty/SqlThinClone/blob/main/LICENSE'
         }
     }
 }
